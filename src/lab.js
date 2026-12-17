@@ -446,6 +446,8 @@ const CLI = {
     const { ui: Lab } = T.ctx;
     const p = (s, c) => T.print(s, c);
     const c0 = a[0];
+    // a terminal that can log in to other machines (the multi-robot simulator): ssh robot1, exit, hostname
+    if ((c0 === 'ssh' || c0 === 'exit' || c0 === 'logout' || c0 === 'hostname') && T.ctx.ssh) return T.ctx.ssh(T, a);
     if (c0 === 'clear') { T.lines = []; if (T.out) T.out.innerHTML = ''; return; }
     if (c0 === 'help') return p(T.ctx.help, 'i');
     if (c0 === 'history') return p(T.hist.map((x, i) => `  ${String(i + 1).padStart(3)}  ${x}`).join('\n'));
@@ -767,7 +769,7 @@ class TermPanel {
     stop.addEventListener('click', () => { T.stop(); inp.focus(); });
     inp.addEventListener('input', () => { T.draft = inp.value; });
     inp.addEventListener('keydown', (e) => {
-      if (e.ctrlKey && (e.key === 'c' || e.key === 'C')) { e.preventDefault(); if (T.proc) T.stop(); else { T.print(`${prompt} ${inp.value}^C`, 'p'); inp.value = ''; T.draft = ''; } return; }
+      if (e.ctrlKey && (e.key === 'c' || e.key === 'C')) { e.preventDefault(); if (T.proc) T.stop(); else { T.print(`${T.ctx.prompt} ${inp.value}^C`, 'p'); inp.value = ''; T.draft = ''; } return; }
       if (e.ctrlKey && (e.key === 'l' || e.key === 'L')) { e.preventDefault(); T.lines = []; out.innerHTML = ''; return; }
       if (T.proc && T.proc.key) return;
       if (e.key === 'Enter') { e.preventDefault(); if (T.proc) { T.print('(a command is still running: press Ctrl+C first, or open another terminal tab)', 'd'); return; } const line = inp.value; inp.value = ''; T.draft = ''; T.run(line); return; }
@@ -788,7 +790,8 @@ class TermPanel {
     const B = T.ctx.bus, PK = T.ctx.pkgs, prompt = T.ctx.prompt;
     const v = inp.value, parts = v.split(/\s+/), cur = parts[parts.length - 1], idx = parts.length - 1;
     let opts = [];
-    if (idx === 0) opts = ['ros2', 'clear', 'help', 'history', 'rqt_graph'];
+    if (idx === 0) opts = ['ros2', 'clear', 'help', 'history', 'rqt_graph'].concat(T.ctx.ssh ? ['ssh', 'exit', 'hostname'] : []);
+    else if (parts[0] === 'ssh' && idx === 1) opts = T.ctx.hosts || [];
     else if (parts[0] === 'ros2' && idx === 1) opts = ROS2_CMDS;
     else if (parts[0] === 'ros2' && idx === 2) opts = VERBS[parts[1]] || (parts[1] === 'run' || parts[1] === 'launch' ? Object.keys(PK) : []);
     else if (parts[0] === 'ros2' && idx >= 3) {

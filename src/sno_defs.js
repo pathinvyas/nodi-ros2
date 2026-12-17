@@ -1435,4 +1435,161 @@ class PickBySight(Node):
 ` + PY_MAIN('PickBySight') },
     },
   },
+  fleet: {
+    id: 'fleet', name: 'Two LIMOs', maker: 'AgileX', catLabel: 'Multi-robot', color: '#2F6FD0', hz: 60, cams: true, mSlam: null,
+    blurb: 'Two LIMOs share one ROS graph and one city. Keep them apart with namespaces, TF prefixes and remapping, drive one without moving the other, and make one follow the other.',
+    chipsHub: ['namespaces', 'TF across robots', 'ssh into each robot'], tabs: [['control', 'drive', 'Control'], ['term', 'terminal', 'Terminal'], ['code', 'code', 'Code'], ['topics', 'topics', 'Topics'], ['missions', 'flag', 'Missions'], ['fix', 'bug', 'Fix it'], ['info', 'book', 'Info']],
+    kbd: 'Drive the selected robot: <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> · <kbd>1</kbd><kbd>2</kbd> pick a robot · click the floor = its goal', keysHint: 'W A S D drive the selected robot, 1 and 2 pick the robot. Click the floor to send it a navigation goal.', teleop: [0.5, 1.0],
+    mainNodes: ['/robot1/limo_base', '/robot2/limo_base', '/robot1/ydlidar_node', '/robot2/ydlidar_node', '/robot1/amcl', '/robot2/amcl'], arena: FLEET_ARENA,
+    make: (d) => new FleetSim(d),
+    view: { dist: 2.4, az: 2.25, el: 0.6, target: [1.8, 0.7, 0.1], minDist: 0.4, maxDist: 10, shadow: 3.6, grid: null, fog: [9, 26] },
+    pkgs: {},
+    welcome: 'This terminal runs on a laptop on the robots\' network (the same ROS_DOMAIN_ID), so it sees both robots\' nodes and topics.\nType `help` for the commands, or try: ros2 node list\nA robot\'s drivers run on the robot itself: ssh robot1 (and exit to come back).',
+    chips: ['ros2 node list', 'ros2 topic list', 'ros2 topic pub --rate 10 /robot1/cmd_vel geometry_msgs/msg/Twist "{linear: {x: 0.2}}"', 'ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args -r __ns:=/robot2', 'ros2 run tf2_ros tf2_echo robot2/base_link robot1/base_link', 'ros2 param set /robot2/limo_base max_linear_speed 0.3', 'ssh robot1'],
+    help: `Two LIMOs on one ROS 2 graph (Jazzy). This terminal is a laptop on the robots' network.
+Each robot's nodes live in its namespace, and its frames carry its name:
+  ros2 node list      ros2 topic list      ros2 topic info /robot1/cmd_vel      ros2 node info /robot2/limo_base
+  ros2 topic pub --rate 10 /robot1/cmd_vel geometry_msgs/msg/Twist "{linear: {x: 0.2}}"
+  ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args -r __ns:=/robot2
+  ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args -r cmd_vel:=/robot1/cmd_vel
+  ros2 run tf2_ros tf2_echo robot2/base_link robot1/base_link      ros2 run tf2_ros tf2_echo map robot1/base_link
+  ros2 param set /robot2/limo_base max_linear_speed 0.3      ros2 topic echo /robot1/amcl_pose
+  ros2 launch limo_bringup navigation.launch.py namespace:=robot1   (then click the floor, or publish /robot1/goal_pose)
+  ros2 launch limo_bringup lane_follow.launch.py namespace:=robot2
+A robot's drivers run on that robot. Log in with ssh, leave with exit:
+  ssh robot1
+  ros2 run ydlidar_ros2_driver ydlidar_ros2_driver_node --ros-args -r __ns:=/robot1 -p frame_id:=robot1/laser_link
+  ros2 launch limo_bringup limo_start.launch.py namespace:=robot1    (the robot's whole bringup, as at boot)
+A node started by hand gets no namespace and none of the launch file's parameters unless you pass them.
+Keys: Up/Down history · Tab completes · Ctrl+C stops · Ctrl+L clears`,
+    missions: [
+      { id: 'f1', title: 'Two of everything', text: 'Run `ros2 node list`. Every LIMO node is there twice: once under `/robot1`, once under `/robot2`.', tab: 'term', xp: 15 },
+      { id: 'f2', title: 'One at a time', text: 'Pick **robot2** in the Control tab and drive it 1 m while robot1 stays exactly where it is.', tab: 'control', xp: 20 },
+      { id: 'f3', title: 'By name', text: 'Drive robot1 50 cm from the terminal: `ros2 topic pub --rate 10 /robot1/cmd_vel geometry_msgs/msg/Twist "{linear: {x: 0.2}}"`', tab: 'term', xp: 20 },
+      { id: 'f4', title: 'Remap the keyboard', text: 'Start `teleop_twist_keyboard` pointed at robot2 (`--ros-args -r __ns:=/robot2`, or remap `cmd_vel`) and drive robot2 50 cm with it.', tab: 'term', xp: 25 },
+      { id: 'f5', title: 'Robot to robot', text: 'Ask TF where robot1 is, seen from robot2: `ros2 run tf2_ros tf2_echo robot2/base_link robot1/base_link`. Both trees meet at `map`.', tab: 'term', xp: 25 },
+      { id: 'f6', title: 'Tune one robot', text: 'Cap robot2 at 0.3 m/s without touching robot1: `ros2 param set /robot2/limo_base max_linear_speed 0.3`.', tab: 'term', xp: 20 },
+      { id: 'f7', title: 'On board', text: '`ssh robot1` and restart its lidar driver by hand, in robot1\'s namespace, with `range_max` set to 4.0. Careful: a node started by hand gets none of the launch file\'s settings, and robot1\'s scans must still be stamped with robot1\'s lidar frame.', tab: 'term', xp: 35 },
+      { id: 'f8', title: 'Follow the leader', text: 'Run the **Follow the leader** template (Code tab), then drive robot1 2 m from the Control tab. Your node must keep robot2 between 0.3 and 1 m from it.', tab: 'code', xp: 40 },
+    ],
+    specs: [['Robots', '2 × AgileX LIMO, four motion modes each'], ['Namespaces', '/robot1 and /robot2'], ['Frames', 'robot1/… and robot2/… (frame_prefix)'], ['Shared', 'one ROS graph, /tf and /tf_static, the arena'], ['Localization', 'amcl on each robot: map → robotN/odom'], ['Machines', 'a laptop (this terminal), robot1 and robot2 (ssh)']],
+    ifaces: [['/robotN/cmd_vel', 'subscribe', 'geometry_msgs/msg/Twist', 'Each base listens in its own namespace, so `/robot1/cmd_vel` never moves robot2'], ['/robotN/odom', 'publish', 'nav_msgs/msg/Odometry', 'Wheel odometry in `robotN/odom`. Each odom frame starts where its robot was switched on'], ['/robotN/scan', 'publish', 'sensor_msgs/msg/LaserScan', 'Stamped `robotN/laser_link`. The other robot shows up as a small arc: its lidar head is all a 2D lidar can see of it'], ['/robotN/amcl_pose', 'publish', 'geometry_msgs/msg/PoseWithCovarianceStamped', 'The robot on the shared map, after each filter update (every 25 cm or 0.2 rad)'], ['/robotN/camera/color/image_raw', 'publish', 'sensor_msgs/msg/Image', 'Each front camera, 320 × 240 `rgb8`'], ['/robotN/goal_pose', 'subscribe', 'geometry_msgs/msg/PoseStamped', 'Goals in `map`, once `navigation.launch.py namespace:=robotN` runs'], ['/tf, /tf_static', 'publish', 'tf2_msgs/msg/TFMessage', 'One tree for both: `map` → `robotN/odom` (amcl) → `robotN/base_footprint` (base driver) → `robotN/base_link` and the sensors (robot_state_publisher with `frame_prefix`)'], ['/robotN/limo_base', 'parameters', 'double / string', 'Each robot has its own: `max_linear_speed`, `motion_mode`, `odom_frame`, `base_frame`'], ['/robotN/amcl', 'parameters', 'string / bool', '`odom_frame_id`, `base_frame_id`, `tf_broadcast`, `update_min_d`']],
+    realism: 'Both robots run the full LIMO simulation (physics, sensors, drivers) and share one physics world, so they can bump into each other. Each robot\'s nodes are started by its launch file inside its namespace, with frame names prefixed from the same argument, exactly as in the launch file below; a node you start by hand gets neither, as on a real robot. The robots and the laptop share one DDS graph (the same `ROS_DOMAIN_ID`); fleets on busy networks sometimes use separate domain IDs with a bridge instead. `ssh` is simulated: it only changes which machine your terminal runs on, and so which packages you can start. amcl is simplified: it needs its scans to fit the robot\'s TF tree, as the real one does, but then it knows the exact pose, so `map → robotN/odom` only takes out the odometry drift.',
+    launchFile: `# limo_bringup/launch/limo_start.launch.py (simplified): what each robot runs at boot
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction
+from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch_ros.actions import Node, PushRosNamespace
+
+
+def generate_launch_description():
+    ns = LaunchConfiguration('namespace')
+    # 'robot1' gives 'robot1/', and no namespace gives '': every frame this robot publishes gets it
+    prefix = PythonExpression(["'", ns, "/' if '", ns, "' else ''"])
+    return LaunchDescription([
+        DeclareLaunchArgument('namespace', default_value=''),
+        GroupAction([
+            PushRosNamespace(ns),   # limo_base -> /robot1/limo_base, cmd_vel -> /robot1/cmd_vel
+            Node(package='robot_state_publisher', executable='robot_state_publisher',
+                 parameters=[{'robot_description': LIMO_URDF, 'frame_prefix': prefix}]),
+            Node(package='tf2_ros', executable='static_transform_publisher', name='base_link_to_laser_link',
+                 arguments=['--x', '0.09', '--z', '0.18',
+                            '--frame-id', [prefix, 'base_link'], '--child-frame-id', [prefix, 'laser_link']]),
+            Node(package='limo_base', executable='limo_base_node', name='limo_base',
+                 parameters=[{'odom_frame': [prefix, 'odom'], 'base_frame': [prefix, 'base_footprint']}]),
+            Node(package='ydlidar_ros2_driver', executable='ydlidar_ros2_driver_node', name='ydlidar_node',
+                 parameters=[{'frame_id': [prefix, 'laser_link']}]),
+            Node(package='orbbec_camera', executable='orbbec_camera_node', name='camera', namespace='camera'),
+            Node(package='nav2_amcl', executable='amcl', name='amcl',
+                 parameters=[{'global_frame_id': 'map', 'odom_frame_id': [prefix, 'odom'],
+                              'base_frame_id': [prefix, 'base_footprint']}]),
+        ]),
+    ])
+`,
+    pyHint: 'Pick a template and press Run. Your node runs on the laptop: name each robot\'s topics with its namespace.',
+    py: {
+      drive: { label: 'Drive one robot (namespace)', code: PY_HEAD + `from geometry_msgs.msg import Twist
+
+ROBOT = 'robot2'   # change to 'robot1' and run again
+
+
+class Driver(Node):
+    """Drives one robot 1 m forward. The node lives in that robot's namespace, so the
+    relative topic name 'cmd_vel' becomes /robot2/cmd_vel: the other robot never hears it."""
+
+    def __init__(self):
+        super().__init__('driver', namespace=ROBOT)
+        self.pub = self.create_publisher(Twist, 'cmd_vel', 10)    # relative: no leading slash
+        self.get_logger().info(f'I am {self.get_fully_qualified_name()}, publishing on {self.pub.topic_name}')
+        self.t = 0.0
+        self.create_timer(0.1, self.tick)
+
+    def tick(self):
+        self.t += 0.1
+        cmd = Twist()
+        if self.t < 5.0:
+            cmd.linear.x = 0.2                  # 0.2 m/s for 5 s: 1 m
+        elif self.t < 5.15:
+            self.get_logger().info('1 m done, stopping')
+        self.pub.publish(cmd)
+` + PY_MAIN('Driver') },
+      follow: { label: 'Follow the leader (TF)', code: PY_HEAD + `from geometry_msgs.msg import Twist
+from tf2_ros import Buffer, TransformListener, TransformException
+
+LEADER, FOLLOWER = 'robot1', 'robot2'
+GAP = 0.6   # metres between the two robots' centres
+
+
+class Follower(Node):
+    """Keeps FOLLOWER about GAP behind LEADER. TF gives the leader's pose in the follower's
+    own frame: each robot's amcl hangs its tree below 'map', so the lookup goes
+    robot2/base_link -> robot2/odom -> map -> robot1/odom -> robot1/base_link."""
+
+    def __init__(self):
+        super().__init__('follower')
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.pub = self.create_publisher(Twist, f'/{FOLLOWER}/cmd_vel', 10)
+        self.create_timer(0.1, self.tick)
+
+    def tick(self):
+        try:
+            t = self.tf_buffer.lookup_transform(f'{FOLLOWER}/base_link', f'{LEADER}/base_link', rclpy.time.Time())
+        except TransformException as e:
+            self.get_logger().info(f'waiting for TF: {e}', throttle_duration_sec=2.0)
+            return
+        x, y = t.transform.translation.x, t.transform.translation.y    # the leader, seen from the follower
+        dist, bearing = math.hypot(x, y), math.atan2(y, x)
+        cmd = Twist()
+        cmd.angular.z = max(-1.5, min(1.5, 2.0 * bearing))
+        if abs(bearing) < 0.8:                  # roughly facing it: close the gap
+            cmd.linear.x = max(-0.2, min(0.8, 2.0 * (dist - GAP)))
+        self.pub.publish(cmd)
+` + PY_MAIN('Follower') },
+      watch: { label: 'Watch both lidars', code: PY_HEAD + `from sensor_msgs.msg import LaserScan
+
+
+class Watch(Node):
+    """One node, two robots: it subscribes to both lidars and reports each robot's
+    closest obstacle. (r=r in the lambda keeps the robot's name for each subscription.)"""
+
+    def __init__(self):
+        super().__init__('fleet_watch')
+        self.closest = {}
+        for r in ('robot1', 'robot2'):
+            self.create_subscription(LaserScan, f'/{r}/scan', lambda msg, r=r: self.on_scan(r, msg), 10)
+        self.create_timer(1.0, self.report)
+
+    def on_scan(self, robot, scan):
+        hits = [(d, i) for i, d in enumerate(scan.ranges) if math.isfinite(d)]
+        if hits:
+            d, i = min(hits)
+            self.closest[robot] = (d, math.degrees(scan.angle_min + i * scan.angle_increment))
+
+    def report(self):
+        for robot, (d, a) in sorted(self.closest.items()):
+            self.get_logger().info(f'{robot}: closest {d:.2f} m at {a:+.0f} degrees')
+` + PY_MAIN('Watch') },
+    },
+  },
 };

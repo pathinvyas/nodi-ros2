@@ -14,7 +14,7 @@ A game-like ROS 2 course that runs entirely in the browser, in a single web page
 |---|---|
 | **Learn** | 12 units, 26 lessons and 153 exercises on ROS 2 Jazzy: the command line, publishers and subscribers, services, custom interfaces, parameters, launch files and TF2, in Python and C++, ending with a driver node for a microcontroller. Lessons are short animated scenes followed by a mix of exercise types (multiple choice, fill in the code, spot the bug, order the steps, drive the turtle). |
 | **Robot Lab** | A 2D robot with a live ROS 2 graph. Use `ros2 topic echo`, `ros2 param set` and friends in the terminal, or write Python nodes with an rclpy-style API. Python runs in your browser through Pyodide. |
-| **SnoBots Robots** | Physics simulators of a Hiwonder AiNex (24-joint small humanoid), a Unitree R1 (humanoid), an AgileX LIMO (four wheel modes) and a LIMO Cobot (LIMO with a 6-axis arm). Each has missions, a terminal, a Python code tab and a live topic graph, plus **broken-robot missions** (tickets where the robot starts with a fault that you fix with `ros2` commands) and a **Vision lab** (a simulated camera, with depth on R1 and on the gripper of the Cobot, and OpenCV in Python). |
+| **SnoBots Robots** | Physics simulators of a Hiwonder AiNex (24-joint small humanoid), a Unitree R1 (humanoid), an AgileX LIMO (four wheel modes) and a LIMO Cobot (LIMO with a 6-axis arm), plus **two LIMOs** sharing one world and one ROS graph, for namespaces, TF prefixes and remapping. Each has missions, a terminal, a Python code tab and a live topic graph, plus **broken-robot missions** (tickets where the robot starts with a fault that you fix with `ros2` commands) and a **Vision lab** (a simulated camera, with depth on R1 and on the gripper of the Cobot, and OpenCV in Python). |
 | **Library** | Books and guides to read inside the app. It has a PDF reader with search (every match highlighted on the page, plus a results list), a contents panel, zoom, selectable text and a saved place in every book. Readers can also open their own PDFs, which stay in their browser. |
 | **Practice, Notebook, Profile** | Review rounds, unit notes, XP, streaks and badges. Progress is saved in the browser. |
 
@@ -35,7 +35,7 @@ The simulators run on a small rigid-body engine written for this project, in the
 
 - **Articulated dynamics.** Featherstone's recursive Newton–Euler algorithm gives the bias forces and the composite-rigid-body algorithm gives the mass matrix. Every link has mass and inertia.
 - **Motors.** Joints are driven by implicit PD servos with torque and speed limits, rotor armature, damping and friction, so a robot can sag, stall or fall.
-- **Contacts.** Boxes, spheres, capsules and wheels touch through soft contacts with Coulomb friction and rolling resistance. They are solved with warm-started projected Gauss–Seidel. Mecanum rollers use anisotropic friction.
+- **Contacts.** Boxes, spheres, capsules and wheels touch through soft contacts with Coulomb friction and rolling resistance. They are solved with warm-started projected Gauss–Seidel. Mecanum rollers use anisotropic friction. Two robots' chassis push apart along the axis of least overlap (a separating-axis test), so two LIMOs can bump into each other.
 - **Walking.** The humanoids use a model-based controller: a footstep planner, a linear-inverted-pendulum / DCM centre-of-mass plan, capture-point stepping to catch pushes, and leg inverse kinematics. When a foot hits something solid (a pitch board or a goal post), AiNex stops and steps back instead of tripping (`bump_reflex`). R1 plans each step from where the last foot was aimed, so it walks at the speed it is told, and its commanded body leans against any measured tilt, which keeps the torso steady and lets it run at full speed and turn without tipping over backwards.
 - **Getting up.** After a fall AiNex and R1 stand up by themselves, through the same physics. AiNex, from its back, pushes up on its arms, swings its feet under and rises like a squat in reverse, keeping its centre of mass over its feet; from its front it first rolls forward onto its back. R1, from its back, sits up with straight legs, pulls its feet in and rocks forward over them; from its front it pushes up, brings its knees under, tucks its toes and sits back onto its feet; lying on a side it first tips over. Its ankles bend less than AiNex's, so it rises from the deep squat leaning forward. The moves were found by an evolution-strategy search in this simulator, with the robot's own controller in the loop, and tested on falls in every direction (R1 also from damping mode). If something blocks AiNex three times, it waits for **Stand up** to be set on its feet by hand. R1 still hangs from a gantry in low-level mode, and the gantry sets it down once it hangs still.
 - **Wheels and sensors.** LIMO's `/odom` is integrated from the wheel encoders, so it drifts when the tyres slip, and SLAM or navigation publish the `map → odom` correction. The IMU and odometry have noise.
@@ -46,7 +46,7 @@ Honest limits: the real Unitree R1 walks with a learned (reinforcement-learning)
 
 ## Broken-robot missions
 
-LIMO, AiNex, R1 and the LIMO Cobot each have a **Fix it** tab with seven tickets. Each one restarts the robot with a real fault in its ROS graph and a bug report from a teammate. There is no button that fixes it: you find the cause and fix it in the terminal, as you would on a real robot.
+LIMO, AiNex, R1 and the LIMO Cobot each have a **Fix it** tab with seven tickets, and the two-LIMO world has three more (see [Two robots, one graph](#two-robots-one-graph)). Each one restarts the robot with a real fault in its ROS graph and a bug report from a teammate. There is no button that fixes it: you find the cause and fix it in the terminal, as you would on a real robot.
 
 ![A Fix it ticket: SLAM gets no scans because of a QoS mismatch](docs/screenshots/limo-fix-it.jpg)
 
@@ -97,6 +97,36 @@ The Cobot's tickets are about its arm and the camera on its gripper. Its bringup
 | Two metres under the table | the detector assumes 30 cm foam cubes, so every distance is ten times too long | distance from a known size, units |
 
 This works because the simulated graph follows the same rules as ROS 2: the robot's own nodes are processes you can stop and start again with `--ros-args -r … -p …`, a parameter of the wrong type crashes a node, publishers and subscriptions with incompatible QoS never connect (and warn once, like DDS discovery), latched `/tf_static` keeps each publisher's transforms, and the TF tree only contains frames that someone is actually publishing. A ticket checks the live simulation, so any fix that really works counts. Hints cost XP.
+
+## Two robots, one graph
+
+![robot2 following robot1 along the road, with robot2's camera in the corner, and the terminal logged in to robot2](docs/screenshots/fleet.jpg)
+
+The **Two LIMOs** simulator puts two full LIMOs in the city arena, on one ROS graph. Each robot's launch file pushes its namespace onto every node (`/robot1/limo_base`, `/robot2/cmd_vel`) and puts the same name in front of every frame it publishes (`robot1/base_link`), the way multi-robot setups do it. The launch file is on the Info tab.
+
+- **A laptop and two robots.** The terminal runs on a laptop on the robots' network, so it sees every topic, but the drivers are only installed on the robots: `ssh robot1` opens a shell there, and `exit` comes back. A node started by hand gets no namespace and none of the launch file's parameters unless you pass them (`--ros-args -r __ns:=/robot1 -p frame_id:=robot1/laser_link`), and `ros2 launch limo_bringup limo_start.launch.py namespace:=robot1` restarts a robot's whole bringup.
+- **One TF tree.** Each robot runs amcl, which publishes `map → robotN/odom`, so `tf2_echo robot2/base_link robot1/base_link` chains through the map. Each odom frame starts where its robot was switched on. The 3D view and the map draw each scan where TF puts its `frame_id`, as RViz would.
+- **They see and bump into each other.** A 2D lidar only sees the other LIMO's lidar head, a small arc in the scan, and the two chassis collide in the physics.
+- **`tf2_ros` in Python.** The lab's rclpy has `tf2_ros` (`Buffer`, `TransformListener`, `TransformBroadcaster`, `StaticTransformBroadcaster`), fed by `/tf` and `/tf_static`, so a node can look up one robot in the other's frame. The Code tab's templates drive one robot through a namespaced node, follow the leader with TF, and watch both lidars from one node.
+
+| Mission | What you do |
+|---|---|
+| Two of everything | `ros2 node list`: every LIMO node is there twice |
+| One at a time | drive robot2 1 m while robot1 stays where it is |
+| By name | drive robot1 50 cm with `ros2 topic pub` on `/robot1/cmd_vel` |
+| Remap the keyboard | drive robot2 with `teleop_twist_keyboard --ros-args -r __ns:=/robot2` |
+| Robot to robot | `ros2 run tf2_ros tf2_echo robot2/base_link robot1/base_link` |
+| Tune one robot | `ros2 param set /robot2/limo_base max_linear_speed 0.3`, leaving robot1 alone |
+| On board | `ssh robot1` and restart its lidar driver by hand, in its namespace and with its frame |
+| Follow the leader | a Python node keeps robot2 0.3–1 m behind robot1, using TF, while you drive robot1 |
+
+Its three Fix it tickets are about robot2:
+
+| Ticket | The fault | What you practise |
+|---|---|---|
+| robot2 answers to the wrong name | robot2's base driver escaped its namespace and listens on the plain `/cmd_vel` | `ros2 node list`, `ssh`, relaunching with `namespace:=` |
+| robot2 lost its body | robot2's `robot_state_publisher` runs without its `frame_prefix` | `/tf_static`, `tf2_echo`, read-only parameters |
+| robot2 sees with robot1's eyes | robot2's lidar stamps its scans `robot1/laser_link`, copied from robot1's settings | `header.frame_id`, frames across robots |
 
 ## The Vision lab
 
@@ -206,6 +236,7 @@ npm test
 - `tests/ainex_lab.test.js` checks AiNex as a ROS graph: its bringup, a TF tree that only holds published frames, and a camera that renders only for real subscribers while still feeding the robot's own vision nodes. It opens all seven AiNex tickets and fixes each one the usual ways (including the wrong bridge that a ticket must catch), and checks the five vision missions, the starter colour thresholds and the tag codes.
 - `tests/r1_lab.test.js` does the same for R1: its bringup, the optical frame, colour and depth `camera_info`, a depth image rendered only for real subscribers, the person locator and follow me, the strolling visitor, all seven R1 tickets with their usual fixes (and a bridge without the optical rotation that must be caught), and the five vision missions with the starter vest thresholds.
 - `tests/cobot_lab.test.js` does the same for the LIMO Cobot: its bringup, arm frames that exist only while its joint states reach `robot_state_publisher`, a gripper camera that renders only for real subscribers, the cube detector's accuracy, released servos, the demo picking by sight, all seven Cobot tickets with their usual fixes, and the five vision missions (one with odometry drift) with starter colour ranges checked against the rendered picture.
+- `tests/fleet.test.js` checks the two-LIMO world: both bringups in their namespaces with prefixed frames joined at `map`, commands that reach one robot only, lidars that see each other's heads, collisions between the robots, the laptop and `ssh`, nodes started by hand without the launch file's settings, duplicate node names, relaunching a bringup, navigation for one robot, all eight missions, the three tickets with their fixes, and the Python `tf2_ros` against the simulator's own TF (it runs `python3` when it is installed).
 - `tests/robots.test.js` drives the four robots:
   - AiNex stands, walks, turns, kicks and catches a push; after a hard one it stands back up by itself from its back and from its front, waits for `/stand_up` when `auto_stand_up` is off, and stops and steps back at the pitch boards instead of tripping
   - R1 walks at the speed it is told (forwards, backwards, sideways), runs at full speed and turns without falling, stands up by itself after falls in 12 directions (standing, walking or running), from its front, from either side and from damping mode, waits for `/loco/stand_up` when `auto_stand_up` is off, holds a joint in low-level PD mode, and is set down standing by the gantry even after a long, swinging hang
@@ -225,7 +256,7 @@ src/
   lesson.js         lesson player and exercise types
   lab.js            Robot Lab: 2D robot, ROS 2 graph, terminal, Python runner
   pyworker.js       Pyodide web worker
-  pyshim.py         rclpy-style API for the browser
+  pyshim.py         rclpy-style API (with tf2_ros and cv_bridge) for the browser
   sno_kin.js        kinematic trees, forward and inverse kinematics
   sno_phys.js       the rigid-body physics engine
   sno_walk.js       biped walking controller (LIPM / DCM)
@@ -233,6 +264,7 @@ src/
   sno_humanoid.js   humanoid models and simulator
   sno_robots.js     AiNex and R1: bringup, cameras, vision nodes, the visitor and missions
   sno_car.js        LIMO and LIMO Cobot: bringup, the arm driver, the gripper camera, the cube detector and the demo
+  sno_fleet.js      two LIMOs in one world: namespaced robots, TF across robots, the laptop terminal and ssh
   sno_defs.js       robot definitions, missions, code templates
   sno_fix.js        broken-robot missions (Fix it tickets)
   sno_vision.js     Vision tab: image viewer, pixel picker, cv2.imshow windows

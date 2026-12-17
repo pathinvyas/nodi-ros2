@@ -1,5 +1,5 @@
 /* ============================== app shell & views ============================== */
-const VIEWS = ['learn', 'lab', 'snobots', 'snobots-ainex', 'snobots-r1', 'snobots-limo', 'snobots-cobot', 'practice', 'notebook', 'library', 'ask', 'profile'];
+const VIEWS = ['learn', 'lab', 'snobots', 'snobots-ainex', 'snobots-r1', 'snobots-limo', 'snobots-cobot', 'snobots-fleet', 'practice', 'notebook', 'library', 'ask', 'profile'];
 const NAV = [['learn', 'learn', 'Learn'], ['lab', 'lab', 'Robot Lab'], ['snobots', 'snobots', 'SnoBots Robots'], ['practice', 'practice', 'Practice'], ['notebook', 'notebook', 'Notebook'], ['library', 'book', 'Library'], ['ask', 'ask', 'Ask Nodi'], ['profile', 'profile', 'Profile']];
 const OFFS = [0, 46, 70, 46, 0, -46, -70, -46];
 

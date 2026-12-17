@@ -510,6 +510,35 @@ class PhysWorld {
       this.contact(ga, gb, px, py, pz, nx, ny, nz, d, f0 + i);
     }
   }
+  // two boxes that both opt in (g.sat: two robots' chassis): the contact normal is the separating axis of least overlap
+  // among the six face normals, so two equal boxes meeting face to face push apart along that face, instead of along
+  // whichever side face their corners happen to lie on
+  boxBoxSat(ga, gb) {
+    const WA = ga.W, WB = gb.W, sa = ga.size, sb = gb.size, m = this.margin;
+    const cx = WA[3] - WB[3], cy = WA[7] - WB[7], cz = WA[11] - WB[11];
+    const rad = (W, s, ax, ay, az) => s[0] * Math.abs(ax * W[0] + ay * W[4] + az * W[8]) + s[1] * Math.abs(ax * W[1] + ay * W[5] + az * W[9]) + s[2] * Math.abs(ax * W[2] + ay * W[6] + az * W[10]);
+    let best = Infinity, ux = 0, uy = 0, uz = 0, rA = 0, rB = 0;
+    for (let a = 0; a < 6; a++) {
+      const W = a < 3 ? WA : WB, k = a % 3, ax = W[k], ay = W[4 + k], az = W[8 + k];
+      const ra = rad(WA, sa, ax, ay, az), rb = rad(WB, sb, ax, ay, az), c = cx * ax + cy * ay + cz * az, ov = ra + rb - Math.abs(c);
+      if (ov < -m) return;
+      if (ov < best) { best = ov; const sg = c < 0 ? -1 : 1; ux = ax * sg; uy = ay * sg; uz = az * sg; rA = ra; rB = rb; }
+    }
+    // u points from gb toward ga; corners of each box that are inside the other (within the margin) touch along it
+    const corners = (P, Q, f0, onA) => {
+      const WP = P.W, s = P.size, WQ = Q.W, h = Q.size;
+      for (let i = 0; i < 8; i++) {
+        const x = i & 1 ? s[0] : -s[0], y = i & 2 ? s[1] : -s[1], z = i & 4 ? s[2] : -s[2];
+        const px = WP[0] * x + WP[1] * y + WP[2] * z + WP[3], py = WP[4] * x + WP[5] * y + WP[6] * z + WP[7], pz = WP[8] * x + WP[9] * y + WP[10] * z + WP[11];
+        const dx = px - WQ[3], dy = py - WQ[7], dz = pz - WQ[11];
+        if (h[0] - Math.abs(WQ[0] * dx + WQ[4] * dy + WQ[8] * dz) < -m || h[1] - Math.abs(WQ[1] * dx + WQ[5] * dy + WQ[9] * dz) < -m || h[2] - Math.abs(WQ[2] * dx + WQ[6] * dy + WQ[10] * dz) < -m) continue;
+        const d = onA ? rB - (dx * ux + dy * uy + dz * uz) : rA + (dx * ux + dy * uy + dz * uz);
+        if (d < -m) continue;
+        this.contact(ga, gb, px, py, pz, ux, uy, uz, Math.min(d, best), f0 + i);
+      }
+    };
+    corners(ga, gb, 40, true); corners(gb, ga, 48, false);
+  }
   // sphere attached to ga against geom gb (static or dynamic); normal points toward ga
   sphVs(ga, cx, cy, cz, r, gb, f) {
     if (gb.t === PH_BOX) { if (!this.sphBox(cx, cy, cz, r, gb)) return; const o = this._s; this.contact(ga, gb, cx - o[0] * r, cy - o[1] * r, cz - o[2] * r, o[0], o[1], o[2], o[3], f); return; }
@@ -540,7 +569,7 @@ class PhysWorld {
   }
   pair(ga, gb) {
     const A = ga.t, B = gb.t, sm = this._sm || (this._sm = []);
-    if (A === PH_BOX && B === PH_BOX) { this.cornersIn(ga, gb, 1, ga, gb, 0); this.cornersIn(gb, ga, -1, ga, gb, 8); return; }
+    if (A === PH_BOX && B === PH_BOX) { if (ga.sat && gb.sat) return this.boxBoxSat(ga, gb); this.cornersIn(ga, gb, 1, ga, gb, 0); this.cornersIn(gb, ga, -1, ga, gb, 8); return; }
     if (A === PH_BOX && B === PH_VCYL) {
       // box corners inside the post, and the post poking into a box face
       const W = gb.W, R = gb.size[0], top = gb.size[1], WA = ga.W, s = ga.size;
