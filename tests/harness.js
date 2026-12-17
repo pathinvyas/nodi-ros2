@@ -10,9 +10,9 @@ function loadModules(files, names) {
   return new Function(code + `\nreturn {${names.join(',')}};`)();
 }
 
-// The four SnoBots simulators with their ROS bus, minus everything that touches the page.
+// The SnoBots simulators with their ROS bus, minus everything that touches the page.
 function loadSims() {
-  const files = ['sno_kin.js', 'sno_phys.js', 'sno_walk.js', 'sno_humanoid.js', 'sno_robots.js', 'sno_car.js', 'sno_defs.js', 'sno_fix.js', 'sno_vision.js'];
+  const files = ['sno_kin.js', 'sno_phys.js', 'sno_walk.js', 'sno_humanoid.js', 'sno_robots.js', 'sno_car.js', 'sno_fleet.js', 'sno_defs.js', 'sno_fix.js', 'sno_vision.js'];
   const code = files.map(read).join('\n;\n');
   const lab = read('lab.js'), core = read('sno_core.js');
   const busSrc = lab.slice(lab.indexOf('const QOS_DEF'), lab.indexOf('const Bus = makeBus();'));

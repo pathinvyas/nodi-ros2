@@ -122,6 +122,7 @@ label.mini select { max-width: 260px; font: 12.5px var(--font-mono); }
 .sno-info .ttable.iface tr { cursor: default; }
 .sno-info .ttable.iface tr:hover td { background: transparent; }
 .sno-info .sno-disclaimer { margin-top: 18px; }
+.sno-info .sno-launch { background: var(--term-bg); color: var(--term-ink); border-radius: 12px; padding: 12px 14px; font: 12px/1.5 var(--font-mono); overflow-x: auto; white-space: pre; margin: 0; }
 @media (max-width: 1240px) { .sno-grid { gap: 14px; } }
 @media (max-width: 860px) { .sno-grid { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 760px) {

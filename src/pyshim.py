@@ -221,6 +221,10 @@ Imu = _mk('sensor_msgs/msg', 'Imu', [('header', Header), ('orientation', Quatern
 Path = _mk('nav_msgs/msg', 'Path', [('header', Header), ('poses', _ListOf(PoseStamped))])
 MapMetaData = _mk('nav_msgs/msg', 'MapMetaData', [('map_load_time', _TimeMsg), ('resolution', F), ('width', I), ('height', I), ('origin', Pose)])
 OccupancyGrid = _mk('nav_msgs/msg', 'OccupancyGrid', [('header', Header), ('info', MapMetaData), ('data', list)])
+Transform = _mk('geometry_msgs/msg', 'Transform', [('translation', Vector3), ('rotation', Quaternion)])
+TransformStamped = _mk('geometry_msgs/msg', 'TransformStamped', [('header', Header), ('child_frame_id', S), ('transform', Transform)])
+PoseWithCovarianceStamped = _mk('geometry_msgs/msg', 'PoseWithCovarianceStamped', [('header', Header), ('pose', PoseWithCovariance)])
+TFMessage = _mk('tf2_msgs/msg', 'TFMessage', [('transforms', _ListOf(TransformStamped))])
 LimoStatus = _mk('limo_msgs/msg', 'LimoStatus', [('header', Header), ('vehicle_state', I), ('control_mode', I), ('battery_voltage', F), ('error_code', I), ('motion_mode', I)])
 CubeDetection = _mk('snobots_msgs/msg', 'CubeDetection', [('header', Header), ('color', S), ('position', Point), ('yaw', F), ('size_px', F)])
 ColorDetection = _mk('snobots_msgs/msg', 'ColorDetection', [('header', Header), ('color', S), ('found', B), ('x', F), ('y', F), ('area', F)])
@@ -746,7 +750,10 @@ _module('std_msgs')
 _module('std_msgs.msg', Header=Header, String=String, Bool=Bool, Int32=Int32, Int64=Int64, Float32=Float32, Float64=Float64, Empty=Empty)
 _module('geometry_msgs')
 _module('geometry_msgs.msg', Vector3=Vector3, Point=Point, Quaternion=Quaternion, Pose=Pose, PoseStamped=PoseStamped, PointStamped=PointStamped, Twist=Twist,
-        PoseWithCovariance=PoseWithCovariance, TwistWithCovariance=TwistWithCovariance)
+        PoseWithCovariance=PoseWithCovariance, TwistWithCovariance=TwistWithCovariance, Transform=Transform, TransformStamped=TransformStamped,
+        PoseWithCovarianceStamped=PoseWithCovarianceStamped)
+_module('tf2_msgs')
+_module('tf2_msgs.msg', TFMessage=TFMessage)
 _module('nav_msgs')
 _module('nav_msgs.msg', Odometry=Odometry, Path=Path, MapMetaData=MapMetaData, OccupancyGrid=OccupancyGrid)
 _module('sensor_msgs')
@@ -772,6 +779,171 @@ _module('rclpy.logging', get_logger=lambda name: RcutilsLogger(name))
 _module('rclpy.timer', Timer=Timer)
 _module('rclpy.publisher', Publisher=Publisher)
 _module('rclpy.subscription', Subscription=Subscription)
+
+
+# ------------------------------------------------------------------ tf2_ros (lab edition): a transform buffer fed by /tf and /tf_static
+class TransformException(Exception):
+    """Base class of the tf2 errors, as in tf2_ros."""
+
+
+class LookupException(TransformException):
+    pass
+
+
+class ConnectivityException(TransformException):
+    pass
+
+
+class ExtrapolationException(TransformException):
+    pass
+
+
+class InvalidArgumentException(TransformException):
+    pass
+
+
+def _qmul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz)
+
+
+def _qrot(q, v):
+    x, y, z, w = q
+    vx, vy, vz = v
+    # v + 2 w (q x v) + 2 q x (q x v)
+    cx, cy, cz = y * vz - z * vy, z * vx - x * vz, x * vy - y * vx
+    cx2, cy2, cz2 = y * cz - z * cy, z * cx - x * cz, x * cy - y * cx
+    return (vx + 2 * (w * cx + cx2), vy + 2 * (w * cy + cy2), vz + 2 * (w * cz + cz2))
+
+
+def _tf_mul(a, b):
+    """(t, q) composition: a then b (b expressed in a's frame)."""
+    r = _qrot(a[1], b[0])
+    return ((a[0][0] + r[0], a[0][1] + r[1], a[0][2] + r[2]), _qmul(a[1], b[1]))
+
+
+def _tf_inv(a):
+    qi = (-a[1][0], -a[1][1], -a[1][2], a[1][3])
+    t = _qrot(qi, a[0])
+    return ((-t[0], -t[1], -t[2]), qi)
+
+
+class Buffer:
+    """Keeps the latest transform for every child frame, from /tf (moving) and /tf_static, and chains them."""
+
+    def __init__(self, cache_time=None, node=None, **kw):
+        self._tf = {}
+
+    def _set(self, ts, static):
+        child = str(ts.child_frame_id).lstrip('/')
+        parent = str(ts.header.frame_id).lstrip('/')
+        if not child or not parent:
+            return False
+        t, q = ts.transform.translation, ts.transform.rotation
+        n = math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w) or 1.0
+        self._tf[child] = (parent, ((t.x, t.y, t.z), (q.x / n, q.y / n, q.z / n, q.w / n)), static, ts.header.stamp)
+        return True
+
+    def set_transform(self, transform, authority=''):
+        return self._set(transform, False)
+
+    def set_transform_static(self, transform, authority=''):
+        return self._set(transform, True)
+
+    def _frames(self):
+        out = set(self._tf)
+        for parent, *_ in self._tf.values():
+            out.add(parent)
+        return out
+
+    def _to_root(self, f):
+        """(root, transform of f in root): follow the parents up."""
+        T = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+        seen = set()
+        while f in self._tf and f not in seen:
+            seen.add(f)
+            parent, Tp, _, _ = self._tf[f]
+            T = _tf_mul(Tp, T)
+            f = parent
+        return f, T
+
+    def _lookup(self, target, source):
+        target, source = str(target).lstrip('/'), str(source).lstrip('/')
+        known = self._frames()
+        for arg, f in (('target_frame', target), ('source_frame', source)):
+            if f not in known:
+                raise LookupException(f'"{f}" passed to lookupTransform argument {arg} does not exist. ')
+        rt, Tt = self._to_root(target)
+        rs, Ts = self._to_root(source)
+        if rt != rs:
+            raise ConnectivityException(f"Could not find a connection between '{target}' and '{source}' because they are not part of the same tree.Tf has two or more unconnected trees.")
+        return _tf_mul(_tf_inv(Tt), Ts)
+
+    def lookup_transform(self, target_frame, source_frame, time=None, timeout=None):
+        """The pose of source_frame in target_frame (where target_frame sees source_frame)."""
+        (t, q) = self._lookup(target_frame, source_frame)
+        m = TransformStamped()
+        m.header.frame_id = str(target_frame).lstrip('/')
+        m.header.stamp = Clock().now().to_msg()
+        m.child_frame_id = str(source_frame).lstrip('/')
+        m.transform.translation.x, m.transform.translation.y, m.transform.translation.z = t
+        m.transform.rotation.x, m.transform.rotation.y, m.transform.rotation.z, m.transform.rotation.w = q
+        return m
+
+    def can_transform(self, target_frame, source_frame, time=None, timeout=None, return_debug_tuple=False):
+        try:
+            self._lookup(target_frame, source_frame)
+            return (True, '') if return_debug_tuple else True
+        except TransformException as e:
+            return (False, str(e)) if return_debug_tuple else False
+
+    def all_frames_as_string(self):
+        return ''.join(f'Frame {c} exists with parent {p}.\n' for c, (p, *_) in sorted(self._tf.items()))
+
+    def all_frames_as_yaml(self):
+        return ''.join(f"{c}: \n  parent: '{p}'\n" for c, (p, *_) in sorted(self._tf.items()))
+
+
+class TransformListener:
+    """Subscribes the node to /tf and /tf_static and fills the buffer."""
+
+    def __init__(self, buffer, node, *, spin_thread=False, qos=None, static_qos=None, **kw):
+        self.buffer = buffer
+        self._subs = [node.create_subscription(TFMessage, '/tf', self._on_tf, 100),
+                      node.create_subscription(TFMessage, '/tf_static', self._on_static, 100)]
+
+    def _on_tf(self, msg):
+        for t in msg.transforms:
+            self.buffer.set_transform(t, 'default_authority')
+
+    def _on_static(self, msg):
+        for t in msg.transforms:
+            self.buffer.set_transform_static(t, 'default_authority')
+
+
+class TransformBroadcaster:
+    def __init__(self, node, qos=None, **kw):
+        self._pub = node.create_publisher(TFMessage, '/tf', 100)
+
+    def sendTransform(self, transform):
+        self._pub.publish(TFMessage(transforms=list(transform) if isinstance(transform, (list, tuple)) else [transform]))
+
+
+class StaticTransformBroadcaster(TransformBroadcaster):
+    def __init__(self, node, qos=None, **kw):
+        self._pub = node.create_publisher(TFMessage, '/tf_static', 100)
+
+
+_tf2 = dict(Buffer=Buffer, TransformListener=TransformListener, TransformBroadcaster=TransformBroadcaster, StaticTransformBroadcaster=StaticTransformBroadcaster,
+            TransformException=TransformException, LookupException=LookupException, ConnectivityException=ConnectivityException,
+            ExtrapolationException=ExtrapolationException, InvalidArgumentException=InvalidArgumentException)
+_module('tf2_ros', **_tf2)
+_module('tf2_ros.buffer', Buffer=Buffer)
+_module('tf2_ros.transform_listener', TransformListener=TransformListener)
+_module('tf2_ros.transform_broadcaster', TransformBroadcaster=TransformBroadcaster)
+_module('tf2_ros.static_transform_broadcaster', StaticTransformBroadcaster=StaticTransformBroadcaster)
 
 
 # ------------------------------------------------------------------ cv_bridge (lab edition): sensor_msgs/Image <-> numpy arrays

@@ -115,8 +115,8 @@ class OccGrid {
 function limoDesc(o = {}) {
   const J = [], V = {}, D = LIMO_DIM, add = (j, vis) => { J.push(j); if (vis) V[j.child] = vis; };
   V.base_link = [
-    { s: 'box', size: [0.3, 0.125, 0.06], xyz: [0, 0, 0.02], m: 'dark' }, { s: 'box', size: [0.322, 0.205, 0.06], xyz: [0, 0, 0.08], m: 'navy' },
-    { s: 'box', size: [0.29, 0.18, 0.012], xyz: [0, 0, 0.116], m: 'grey' }, { s: 'box', size: [0.2, 0.209, 0.008], xyz: [-0.02, 0, 0.06], m: 'accent' },
+    { s: 'box', size: [0.3, 0.125, 0.06], xyz: [0, 0, 0.02], m: 'dark' }, { s: 'box', size: [0.322, 0.205, 0.06], xyz: [0, 0, 0.08], m: o.body || 'navy' },
+    { s: 'box', size: [0.29, 0.18, 0.012], xyz: [0, 0, 0.116], m: 'grey' }, { s: 'box', size: [0.2, 0.209, 0.008], xyz: [-0.02, 0, 0.06], m: o.stripe || 'accent' },
     { s: 'box', size: [0.026, 0.11, 0.03], xyz: [0.155, 0, 0.085], m: 'glass' }, { s: 'cyl', size: [0.008, 0.004], ax: 'x', xyz: [0.169, 0.03, 0.085], m: 'glow' }, { s: 'cyl', size: [0.008, 0.004], ax: 'x', xyz: [0.169, -0.03, 0.085], m: 'glow' },
     { s: 'box', size: [0.004, 0.12, 0.012], xyz: [-0.162, 0, 0.085], m: 'red' }];
   if (!o.cobot) V.base_link.push({ s: 'box', size: [0.07, 0.07, 0.04], xyz: [0.09, 0, 0.142], m: 'dark' }, { s: 'cyl', size: [0.035, 0.035], xyz: [0.09, 0, 0.18], m: 'servo' }, { s: 'cyl', size: [0.036, 0.006], xyz: [0.09, 0, 0.17], m: 'accent' });
@@ -236,14 +236,17 @@ class LimoSim extends SnoSim {
     this.lane = this.A.road ? laneLoop(this.A.road, this.A.road.r + this.A.road.lane) : null;
     this.ranges = new Array(360).fill(Infinity); this.mode = 'diff';
     this.beh = { slam: false, lane: false, nav: false };
+    // a robot in a fleet (def.fleet) lives in a namespace (ns: '/robot1') with frame names prefixed (fp: 'robot1/'),
+    // and shares the fleet's graph, physics world and arena; on its own it has the root namespace and plain frame names
+    this.ns = SnoSim.normNs(def.ns || ''); this.fp = def.fp || ''; this.fleet = def.fleet || null;
     // physics: the robot, the arena walls and obstacles
-    this.world = new PhysWorld({ h: 1 / 480, mu: 0.9 });
-    this.rb = physFromKin(this.kin, limoPhys(!!def.cobot)); this.world.add(this.rb);
+    this.world = def.world || new PhysWorld({ h: 1 / 480, mu: 0.9 });
+    this.rb = physFromKin(this.kin, limoPhys(!!def.cobot)); this.rb.robot = this; this.world.add(this.rb);
     this.wheels = LIMO_WHEELS.map(w => ({ w, k: this.rb.ji[w + '_wheel_joint'], s: this.rb.ji[w + '_steering_joint'], g: this.rb.geoms.find(g => g.link === w + '_wheel_link'), sb: this.rb.linkBody[w + '_steering_link'] }));
     this.gains = { kp: this.rb.kp.slice(), kd: this.rb.kd.slice() };
-    this.buildStatics(); this.vizF = 0.25; this.vizSize = 0.35;
+    if (!def.world) this.buildStatics(); this.vizF = 0.25; this.vizSize = 0.35;
     // balls for the camera to find: real rigid bodies that LIMO can push and you can grab (Ctrl+drag)
-    this.balls = (this.A.balls || []).map(b => { const sys = physSphere('ball_' + b.color, BALL_R, 0.12, { mu: 0.7 }); this.world.add(sys); return Object.assign({ sys }, b); });
+    this.balls = def.world ? [] : (this.A.balls || []).map(b => { const sys = physSphere('ball_' + b.color, BALL_R, 0.12, { mu: 0.7 }); this.world.add(sys); return Object.assign({ sys }, b); });
     this.reset();
   }
   buildStatics() {
@@ -256,13 +259,29 @@ class LimoSim extends SnoSim {
     });
     A.circles.forEach(c => W.addCyl(c.x, c.y, c.kind === 'tree' ? 0.03 : c.r, c.h, { mu: 0.5 }));
   }
+  // names in this robot's namespace: nodes and topics ('cmd_vel' -> '/robot1/cmd_vel'), and frames ('odom' -> 'robot1/odom')
+  nn(node) { return SnoSim.resolve(String(node).replace(/^\//, ''), this.ns); }
+  rt(topic) { return SnoSim.resolve(topic, this.ns); }
+  F(frame) { return this.fp + frame; }
+  // the frames the base driver publishes (odom -> base), from its parameters
+  baseFrames() { const c = this.pn('base'), o = this.P(c, 'odom_frame'), b = this.P(c, 'base_frame'); return { odom: o == null ? this.F('odom') : String(o), base: b == null ? this.F(this.kin.root) : String(b) }; }
+  // the robot_state_publisher's frame_prefix (null while it is not running)
+  rspPrefix() { if (!this.procs.rsp) return null; const v = this.P(this.pn('rsp'), 'frame_prefix'); return v == null ? '' : String(v); }
+  // the odom frame that localization hangs below 'map' (null: no localization running)
+  locOdom() { if (this.procs.amcl) { const v = this.P(this.pn('amcl'), 'odom_frame_id'); return v == null ? this.F('odom') : String(v); } return this.beh.slam || this.beh.nav ? this.baseFrames().odom : null; }
+  // the node that publishes map -> odom, if any
+  locNode() { return this.procs.amcl ? this.pn('amcl') : this.beh.slam ? this.pn('slam') : this.beh.nav ? this.nn('/navigator') : null; }
+  teleTopic() { return this.rt('cmd_vel'); }
+  teleop(vx, vy, wz, src = this.nn('/teleop_panel')) { super.teleop(vx, vy, wz, src); }
   reset() {
-    const [x, y, th] = this.A.start, rb = this.rb;
+    const [x, y, th] = this.def.start || this.A.start, rb = this.rb;
     for (const n in rb.ji) { const k = rb.ji[n]; rb.q[k] = 0; rb.qt[k] = 0; rb.vt[k] = 0; rb.tff[k] = 0; rb.kp[k] = this.gains.kp[k]; rb.kd[k] = this.gains.kd[k]; }
     rb.setYaw(x, y, 0.0004, th); rb.zeroVel(); this.world.cache.clear(); this.grab = null; if (this.wheels) this.wheels.forEach(W => { W.I = 0; });
     (this.balls || []).forEach(b => { b.sys.setYaw(b.x, b.y, BALL_R, 0); b.sys.zeroVel(); });
     Object.assign(this, { x, y, th, vx: 0, vy: 0, w: 0, steer: 0, bumps: 0, bumpT: -9, bumping: null, trail: [], otrail: [], wheelA: 0, cmdV: [0, 0, 0] });
-    this.odom = { x, y, th, v: 0, vy: 0, w: 0 };
+    // odometry starts where the robot is switched on: on its own, that is the arena's origin pose; in a fleet each robot's
+    // odom frame starts at its own spawn point, so only localization (map -> odom) relates the two robots
+    this.odom = this.def.odomAtSpawn ? { x: 0, y: 0, th: 0, v: 0, vy: 0, w: 0 } : { x, y, th, v: 0, vy: 0, w: 0 };
     this.st = { dist: 0, modes: {}, strafe: 0, cliDist: 0, userDist: 0, lap: 0, laneIdx: -1, vLine: 0, vLineIdx: -1, ids: new Set(), still: 0, vHz: false, vInfo: false };
     this.light = { t: 0, s: 'green' }; this.goal = null; this.path = null; this.navState = 'idle';
     this.slam.clear(); this.imuPrev = null; this.tf = null;
@@ -270,28 +289,32 @@ class LimoSim extends SnoSim {
     this.resetExtra();
     this.readState(0);
   }
-  teleport(x, y, th) { this.rb.setYaw(x, y, 0.0004, th); this.rb.zeroVel(); Object.assign(this.odom, { x, y, th }); this.trail = []; this.otrail = []; this.readState(0); }
+  teleport(x, y, th) { this.rb.setYaw(x, y, 0.0004, th); this.rb.zeroVel(); if (!this.def.odomAtSpawn) Object.assign(this.odom, { x, y, th }); this.trail = []; this.otrail = []; this.readState(0); }
   // the wheels' contact model follows the motion mode: rubber tyres, rubber tracks, or mecanum rollers (anisotropic friction)
   applyWheelModel() {
     const r2 = Math.SQRT1_2, dirs = { front_left: [r2, -r2, 0], front_right: [r2, r2, 0], rear_left: [r2, r2, 0], rear_right: [r2, -r2, 0] };
     this.wheels.forEach(W => { const g = W.g; if (this.mode === 'mecanum') { g.aniso = dirs[W.w]; g.anisoB = W.sb; g.mu2 = 0.03; g.mu = 0.9; } else { g.aniso = null; g.mu = this.mode === 'tracked' ? 1.15 : 0.9; } });
   }
   resetExtra() { }
-  P0(k) { return this.P('/limo_base', k); }
+  P0(k) { return this.P(this.pn('base'), k); }
   /* ---------- ROS ---------- */
   setupRos() {
-    this.tn = {}; this.tfStatic = new Map(); const B = this.bus;
+    this.tn = {}; const B = this.bus;
     // the TF tree is what is actually being published: static frames from /tf_static, moving links from the robot model
-    B.onPublish = (node, topic, type, msg) => {
-      if (topic === '/tf_static' && msg && msg.transforms) this.noteStatic(node, msg.transforms);
-      if (topic === '/marker_id' && type === 'std_msgs/msg/Int32' && msg) this.markerSeen(Math.trunc(+msg.data), node);
-    };
-    B.onRemove = (node) => { this.tfStatic.delete(node); };
+    // (a robot in a fleet shares the fleet's record of static frames; the fleet listens to the graph for all of them)
+    this.tfStatic = this.fleet ? this.fleet.tfStatic : new Map();
+    if (!this.fleet) {
+      B.onPublish = (node, topic, type, msg) => {
+        if (topic === '/tf_static' && msg && msg.transforms) this.noteStatic(node, msg.transforms);
+        if (topic === '/marker_id' && type === 'std_msgs/msg/Int32' && msg) this.markerSeen(Math.trunc(+msg.data), node);
+      };
+      B.onRemove = (node) => { this.tfStatic.delete(node); };
+    }
     B.topic('/tf_static', 'tf2_msgs/msg/TFMessage').latched = true;
-    const C = LIMO_CAM, cam = '/camera/camera';
-    this.camCfg = { key: 'camera', node: cam, w: C.w, h: C.h, f: +((C.h / 2) / Math.tan(C.vfov * Math.PI / 360)).toFixed(4), fps: () => this.P(cam, 'color_fps'), on: () => this.P(cam, 'enable_color') !== false, frame: () => 'camera_color_optical_frame' };
+    const C = LIMO_CAM, self = this;
+    this.camCfg = { key: 'camera', get node() { return self.pn('camera'); }, w: C.w, h: C.h, f: +((C.h / 2) / Math.tan(C.vfov * Math.PI / 360)).toFixed(4), fps: () => this.P(this.pn('camera'), 'color_fps'), on: () => this.P(this.pn('camera'), 'enable_color') !== false, frame: () => this.F('camera_color_optical_frame') };
     this.restoreRobot({});
-    if (this.lane) { this.node('/lane_detector', 'vision', [['lookahead', 0.3, 'double', [0.1, 0.8]]]); B.advertise('/lane_detector', '/lane_error', 'std_msgs/msg/Float64'); B.advertise('/lane_detector', '/traffic_light', 'std_msgs/msg/String'); }
+    if (this.lane) { const ld = this.nn('/lane_detector'); this.node(ld, 'vision', [['lookahead', 0.3, 'double', [0.1, 0.8]]]); B.advertise(ld, this.rt('lane_error'), 'std_msgs/msg/Float64'); B.advertise(ld, this.rt('traffic_light'), 'std_msgs/msg/String'); }
     this.setupExtra();
   }
   staticJoints() { return ['base_joint', 'laser_joint', 'camera_joint', 'camera_color_optical_joint', 'imu_joint'].concat(this.def.cobot ? ['arm_mount'] : []); }
@@ -304,31 +327,36 @@ class LimoSim extends SnoSim {
     const B = this.bus;
     Object.keys(this.procs).forEach(k => this.stopProc(k));
     ['nav', 'lane'].forEach(k => { if (this.beh[k]) this.setBeh(k, false); });
-    [...B.nodes.keys()].filter(n => n === '/teleop_panel' || n === '/goal_tool' || /^\/(static_transform_publisher_|relay)/.test(n)).forEach(n => B.removeNode(n));
-    this._tele = null; this.keys = {}; this.cmd = { vx: 0, vy: 0, wz: 0, t: -1e9, src: '', kind: '' }; this.warnT = {}; this.lastWarn = ''; B.clashes.clear();
+    [...B.nodes.keys()].filter(n => n === this.nn('/teleop_panel') || n === this.nn('/goal_tool') || (!this.fleet && /^\/(static_transform_publisher_|relay)/.test(n))).forEach(n => B.removeNode(n));
+    this._tele = null; this.keys = {}; this.cmd = { vx: 0, vy: 0, wz: 0, t: -1e9, src: '', kind: '' }; this.warnT = {}; this.lastWarn = ''; if (!this.fleet) B.clashes.clear();
     this.launchProcs(['rsp', 'laser_tf', 'base', 'lidar', 'camera'].concat(cfg.slam ? ['slam'] : [], this.extraProcs ? this.extraProcs() : []), cfg);
-    if (cfg.joy) { const st = cfg.joy === 'stamped'; this.node('/teleop_panel', 'teleop', [['publish_stamped_twist', st, 'bool']]); B.advertise('/teleop_panel', '/cmd_vel', st ? 'geometry_msgs/msg/TwistStamped' : 'geometry_msgs/msg/Twist'); }
-    if (SnoUI.cur === this) SnoUI.refreshTab('control');
+    if (cfg.joy) { const st = cfg.joy === 'stamped', tl = this.nn('/teleop_panel'); this.node(tl, 'teleop', [['publish_stamped_twist', st, 'bool']]); B.advertise(tl, this.rt('cmd_vel'), st ? 'geometry_msgs/msg/TwistStamped' : 'geometry_msgs/msg/Twist'); }
+    if (this.isCur()) SnoUI.refreshTab('control');
   }
   /* ---------- the robot's own nodes are processes: they can crash, be restarted, remapped and given parameters ---------- */
   procDefs() {
     if (this._pd) return this._pd;
     const B = this.bus, TF = 'tf2_msgs/msg/TFMessage', LS = 'sensor_msgs/msg/LaserScan', latched = { dur: 'TRANSIENT_LOCAL', depth: 1 };
     const qosOk = (k, v) => k.startsWith('qos_overrides.') && !['reliable', 'best_effort', 'system_default'].includes(String(v)) ? `${k}: '${v}' is not a reliability (use reliable or best_effort)` : '';
-    const statics = (node, joints) => { B.topic('/tf_static', TF).latched = true; B.advertise(node, '/tf_static', TF, latched); this.pub(node, '/tf_static', TF, this.tfMsg(joints.map(n => { const j = this.kin.J[n]; return [j.parent, j.child, j.O]; }))); };
+    const statics = (node, joints, pre = '') => { B.topic('/tf_static', TF).latched = true; B.advertise(node, '/tf_static', TF, latched); this.pub(node, '/tf_static', TF, this.tfMsg(joints.map(n => { const j = this.kin.J[n]; return [pre + j.parent, pre + j.child, j.O]; }))); };
     return (this._pd = {
-      rsp: { pkg: 'robot_state_publisher', exe: 'robot_state_publisher', node: '/robot_state_publisher', kind: 'description', params: () => [['publish_frequency', 20.0, 'double', [1, 100]]],
-        start: () => { const n = '/robot_state_publisher'; B.advertise(n, '/tf', TF); B.subscribe(n, '/joint_states', 'sensor_msgs/msg/JointState', () => {}); statics(n, this.staticJoints().filter(j => j !== 'laser_joint')); this.kin.links.slice(0, 4).forEach(l => this.log(n, 'INFO', `got segment ${l}`)); } },
+      // frame_prefix (read once at start-up) goes in front of every frame it publishes. It is empty unless given: the
+      // robot's launch file sets it from its namespace argument ('robot1/' for namespace:=robot1)
+      rsp: { pkg: 'robot_state_publisher', exe: 'robot_state_publisher', node: '/robot_state_publisher', kind: 'description', params: () => [['publish_frequency', 20.0, 'double', [1, 100]], ['frame_prefix', '', 'string', null, true]],
+        launch: (ns) => ({ frame_prefix: SnoSim.pfx(ns) }),
+        start: (rec) => { const n = rec.node, pre = String(this.P(n, 'frame_prefix') || ''); B.advertise(n, '/tf', TF); rec.un.push(B.subscribe(n, rec.R('joint_states'), 'sensor_msgs/msg/JointState', () => {})); statics(n, this.staticJoints().filter(j => j !== 'laser_joint'), pre); this.kin.links.slice(0, 4).forEach(l => this.log(n, 'INFO', `got segment ${pre}${l}`)); } },
+      // its frames come from the launch file's arguments: the namespace's prefix (rec.opt.pre overrides it)
       laser_tf: { pkg: null, exe: 'static_transform_publisher', node: '/base_link_to_laser_link', kind: 'tf', params: () => [],
-        start: () => statics('/base_link_to_laser_link', ['laser_joint']) },
+        start: (rec) => statics(rec.node, ['laser_joint'], rec.opt.pre != null ? rec.opt.pre : SnoSim.pfx(rec.opt.ns || '')) },
       base: { pkg: 'limo_base', exe: 'limo_base_node', node: '/limo_base', kind: 'sim',
-        params: () => [['max_linear_speed', 1.0, 'double', [0.05, 1.0]], ['max_angular_speed', 2.5, 'double', [0.1, 4]], ['cmd_timeout', 0.6, 'double', [0.1, 5]], ['motion_mode', this.mode || 'diff', 'string']],
+        params: () => [['max_linear_speed', 1.0, 'double', [0.05, 1.0]], ['max_angular_speed', 2.5, 'double', [0.1, 4]], ['cmd_timeout', 0.6, 'double', [0.1, 5]], ['motion_mode', this.mode || 'diff', 'string'], ['odom_frame', 'odom', 'string', null, true], ['base_frame', this.kin.root, 'string', null, true]],
+        launch: (ns) => ({ odom_frame: SnoSim.pfx(ns) + 'odom', base_frame: SnoSim.pfx(ns) + this.kin.root }),
         check: (k, v) => k === 'motion_mode' && !LIMO_MODES.some(x => x[0] === String(v).toLowerCase()) ? 'motion_mode must be diff, ackermann, tracked or mecanum' : ['max_linear_speed', 'max_angular_speed', 'cmd_timeout'].includes(k) && (v <= 0 || v > 5) ? `${k} is out of range` : '',
         start: (rec) => {
-          const c = '/limo_base', R = rec.R; this.tn.cmd = R('cmd_vel'); this.tn.odom = R('odom'); this.tn.imu = R('imu'); this.tn.status = R('limo_status');
+          const c = rec.node, R = rec.R; this.tn.cmd = R('cmd_vel'); this.tn.odom = R('odom'); this.tn.imu = R('imu'); this.tn.status = R('limo_status');
           rec.un.push(this.cmdVelSub(c, this.tn.cmd));
           [[this.tn.odom, 'nav_msgs/msg/Odometry'], [this.tn.imu, 'sensor_msgs/msg/Imu'], [this.tn.status, 'limo_msgs/msg/LimoStatus'], ['/tf', TF]].forEach(([t, ty]) => B.advertise(c, t, ty));
-          B.service('/reset_world', 'std_srvs/srv/Empty', c, () => { this.reset(); this.event('service', '/reset_world'); return {}; });
+          const rw = R('reset_world'); B.service(rw, 'std_srvs/srv/Empty', c, () => { this.reset(); this.event('service', rw); return {}; });
           const mm = String(this.P(c, 'motion_mode')).toLowerCase(); if (mm !== this.mode && LIMO_MODES.some(x => x[0] === mm)) this.setMode(mm, true);
           this.log(c, 'INFO', `LIMO base ready, listening on ${this.tn.cmd} (motion mode: ${this.mode})`);
         },
@@ -336,9 +364,10 @@ class LimoSim extends SnoSim {
       lidar: { pkg: 'ydlidar_ros2_driver', exe: 'ydlidar_ros2_driver_node', node: '/ydlidar_node', kind: 'driver',
         // frame_id and the QoS override are read once at start-up, so they are read-only here: restart the driver to change them
         params: () => [['range_max', 8.0, 'double', [1, 12]], ['frequency', 10.0, 'double', [5, 12], true], ['frame_id', 'laser_link', 'string', null, true], ['qos_overrides./scan.publisher.reliability', 'reliable', 'string', null, true]],
+        launch: (ns) => ({ frame_id: SnoSim.pfx(ns) + 'laser_link' }),
         check: qosOk, crash: '[YDLIDAR]:Error, cannot bind to the specified serial port[/dev/ydlidar] and baudrate[115200]',
         start: (rec) => {
-          const n = '/ydlidar_node', be = this.P(n, 'qos_overrides./scan.publisher.reliability') === 'best_effort'; this.tn.scan = rec.R('scan');
+          const n = rec.node, be = this.P(n, 'qos_overrides./scan.publisher.reliability') === 'best_effort'; this.tn.scan = rec.R('scan');
           B.advertise(n, this.tn.scan, LS, { rel: be ? 'BEST_EFFORT' : 'RELIABLE', depth: be ? 5 : 10 });
           this.log(n, 'INFO', '[YDLIDAR] Lidar running correctly! The health status: good'); this.log(n, 'INFO', `Now YDLIDAR is scanning: ${this.tn.scan} in frame '${this.P(n, 'frame_id')}', 10 Hz`);
         },
@@ -347,7 +376,7 @@ class LimoSim extends SnoSim {
       camera: { pkg: 'orbbec_camera', exe: 'orbbec_camera_node', node: '/camera/camera', kind: 'driver',
         params: () => [['camera_name', 'camera', 'string', null, true], ['color_width', LIMO_CAM.w, 'integer', null, true], ['color_height', LIMO_CAM.h, 'integer', null, true], ['color_fps', 10, 'integer', [1, 30]], ['enable_color', true, 'bool']],
         start: (rec) => {
-          const n = '/camera/camera'; this.tn.img = rec.R('/camera/color/image_raw'); this.tn.info = rec.R('/camera/color/camera_info'); this.camLast = null; this.camDue = null;
+          const n = rec.node; this.tn.img = rec.R('color/image_raw'); this.tn.info = rec.R('color/camera_info'); this.camLast = null; this.camDue = null;
           B.advertise(n, this.tn.img, 'sensor_msgs/msg/Image'); B.advertise(n, this.tn.info, 'sensor_msgs/msg/CameraInfo');
           this.log(n, 'INFO', `color: ${LIMO_CAM.w}x${LIMO_CAM.h} rgb8 @ ${this.P(n, 'color_fps')} fps on ${this.tn.img}`);
         },
@@ -356,7 +385,7 @@ class LimoSim extends SnoSim {
         params: () => [['resolution', 0.05, 'double', [0.05, 0.05], true], ['map_update_interval', 1.0, 'double', [0.2, 5]], ['qos_overrides./scan.subscription.reliability', 'reliable', 'string', null, true]],
         check: qosOk,
         start: (rec) => {
-          const n = '/slam_toolbox', R = rec.R, be = this.P(n, 'qos_overrides./scan.subscription.reliability') === 'best_effort'; this.tn.map = R('map');
+          const n = rec.node, R = rec.R, be = this.P(n, 'qos_overrides./scan.subscription.reliability') === 'best_effort'; this.tn.map = R('map');
           B.advertise(n, this.tn.map, 'nav_msgs/msg/OccupancyGrid', latched); B.advertise(n, '/tf', TF);
           rec.un.push(B.subscribe(n, R('scan'), LS, (m) => this.onSlamScan(m), { rel: be ? 'BEST_EFFORT' : 'RELIABLE', depth: 5 }), B.subscribe(n, R('odom'), 'nav_msgs/msg/Odometry', () => {}), B.subscribe(n, '/tf', TF, () => {}), B.subscribe(n, '/tf_static', TF, () => {}, latched));
           this.beh.slam = true; this.log(n, 'INFO', 'Using solver plugin solver_plugins::CeresSolver'); this.log(n, 'INFO', 'CeresSolver: Using SCHUR_JACOBI preconditioner.');
@@ -366,34 +395,36 @@ class LimoSim extends SnoSim {
   }
   /* ---------- TF: frames exist only while someone publishes them ---------- */
   // pose of a frame in odom, following the published tree; null when the chain is broken
+  // (frame names are the ones actually published: the base's odom_frame and base_frame, the robot_state_publisher's
+  // frame_prefix in front of each link; 'map' hangs above the odom frame that localization names)
   poseOf(f, d = 0) {
     if (!f || d > 16) return null;
-    const base = !!this.procs.base, root = this.kin.root;
-    if (f === 'odom') return base ? K3.I() : null;
-    if (f === 'map') return base && (this.beh.slam || this.beh.nav) ? K3.inv(this.mapToOdom()) : null;
-    if (f === root) { if (!base) return null; const O = this.odom; return K3.fromRPY(O.x, O.y, 0, 0, 0, O.th); }
+    const base = !!this.procs.base, root = this.kin.root, bf = this.baseFrames();
+    if (f === bf.odom) return base ? K3.I() : null;
+    if (f === 'map') return base && this.locOdom() === bf.odom ? K3.inv(this.mapToOdom()) : null;
+    if (f === bf.base) { if (!base) return null; const O = this.odom; return K3.fromRPY(O.x, O.y, 0, 0, 0, O.th); }
     const st = this.staticOf(f); if (st) { const P = this.poseOf(st.parent, d + 1); return P ? K3.mul(P, st.T) : null; }
     this._sk = this._sk || new Set(this.staticJoints().map(n => this.kin.J[n].child));
-    if (this.kin.T[f] && !this._sk.has(f) && this.procs.rsp) { const R0 = this.poseOf(root, d + 1); return R0 ? K3.mul(R0, K3.mul(K3.inv(this.kin.T[root]), this.kin.T[f])) : null; }
+    const pre = this.rspPrefix(), l = pre != null && f.startsWith(pre) ? f.slice(pre.length) : null;
+    if (l && this.kin.T[l] && !this._sk.has(l) && l !== root) { const R0 = this.poseOf(pre + root, d + 1); return R0 ? K3.mul(R0, K3.mul(K3.inv(this.kin.T[root]), this.kin.T[l])) : null; }
     return null;
   }
   setupExtra() { }
   onParam(node, k, v) {
-    if (node === '/limo_base' && k === 'motion_mode') { const m = String(v).toLowerCase(), ok = LIMO_MODES.some(x => x[0] === m) || m === 'mcnamu'; if (!ok) return { ok: false, reason: 'motion_mode must be diff, ackermann, tracked or mecanum' }; this.setMode(m === 'mcnamu' ? 'mecanum' : m, true); this.event('param', { node, k, v: m }); return { ok: true }; }
+    if (node === this.pn('base') && k === 'motion_mode') { const m = String(v).toLowerCase(), ok = LIMO_MODES.some(x => x[0] === m) || m === 'mcnamu'; if (!ok) return { ok: false, reason: 'motion_mode must be diff, ackermann, tracked or mecanum' }; this.setMode(m === 'mcnamu' ? 'mecanum' : m, true); this.event('param', { node, k, v: m }); return { ok: true }; }
     this.event('param', { node, k, v }); return { ok: true };
   }
   setMode(m, fromParam) {
     if (!LIMO_MODES.some(x => x[0] === m)) return;
-    this.mode = m; this.steer = 0; this.applyWheelModel(); if (!fromParam) this.setP('/limo_base', 'motion_mode', m);
-    else this.setP('/limo_base', 'motion_mode', m);
-    this.event('mode', m); SnoUI.refreshTab('control'); if (this.view3) this.applyModeVisuals();
+    this.mode = m; this.steer = 0; this.applyWheelModel(); this.setP(this.pn('base'), 'motion_mode', m);
+    this.event('mode', m); if (this.isCur()) SnoUI.refreshTab('control'); if (this.view3) this.applyModeVisuals();
   }
   behaviors() {
     const b = {
-      'slam.launch.py': { label: 'slam_toolbox', nodes: ['/slam_toolbox'], on: () => this.beh.slam, set: (on) => this.setBeh('slam', on), hello: '[slam_toolbox-1] [INFO] Using solver plugin solver_plugins::CeresSolver (sim: log-odds grid, 5 cm cells)' },
-      'navigation.launch.py': { label: 'navigation', nodes: ['/navigator'], on: () => this.beh.nav, set: (on) => this.setBeh('nav', on), hello: '[navigator-1] [INFO] map loaded (static map of the arena). Send a goal: click the floor or the map, or publish /goal_pose' },
+      'slam.launch.py': { label: 'slam_toolbox', nodes: [this.pn('slam')], on: () => this.beh.slam, set: (on) => this.setBeh('slam', on), hello: '[slam_toolbox-1] [INFO] Using solver plugin solver_plugins::CeresSolver (sim: log-odds grid, 5 cm cells)' },
+      'navigation.launch.py': { label: 'navigation', nodes: [this.nn('/navigator')], on: () => this.beh.nav, set: (on) => this.setBeh('nav', on), hello: '[navigator-1] [INFO] map loaded (static map of the arena). Send a goal: click the floor or the map, or publish /goal_pose' },
     };
-    if (this.lane) b['lane_follow.launch.py'] = { label: 'lane follower', nodes: ['/lane_follower'], on: () => this.beh.lane, set: (on) => this.setBeh('lane', on), hello: '[lane_follower-1] [INFO] following /lane_error, stopping for red on /traffic_light' };
+    if (this.lane) b['lane_follow.launch.py'] = { label: 'lane follower', nodes: [this.nn('/lane_follower')], on: () => this.beh.lane, set: (on) => this.setBeh('lane', on), hello: '[lane_follower-1] [INFO] following /lane_error, stopping for red on /traffic_light' };
     return b;
   }
   setBeh(k, on) {
@@ -401,20 +432,20 @@ class LimoSim extends SnoSim {
     if (k === 'slam') { if (on) this.startProc('slam'); else this.stopProc('slam'); this.event('behavior', { k, on }); SnoUI.refreshTab('control'); return; }
     this.beh[k] = on;
     if (k === 'lane') {
-      if (on) { this.node('/lane_follower', 'behavior', [['speed', 0.3, 'double', [0.05, 0.8]], ['kp', 6.0, 'double', [0, 20]]]); B.advertise('/lane_follower', '/cmd_vel', 'geometry_msgs/msg/Twist'); this.laneIn = { err: null, t: -9, light: 'none' }; this.unLane = [B.subscribe('/lane_follower', '/lane_error', 'std_msgs/msg/Float64', (m) => { this.laneIn.err = +m.data; this.laneIn.t = this.t; }), B.subscribe('/lane_follower', '/traffic_light', 'std_msgs/msg/String', (m) => { this.laneIn.light = String(m.data); })]; if (this.beh.nav) this.setBeh('nav', false); }
-      else { (this.unLane || []).forEach(u => u()); B.removeNode('/lane_follower'); this.teleop(0, 0, 0); }
+      if (on) { this.node(this.nn('/lane_follower'), 'behavior', [['speed', 0.3, 'double', [0.05, 0.8]], ['kp', 6.0, 'double', [0, 20]]]); B.advertise(this.nn('/lane_follower'), this.rt('cmd_vel'), 'geometry_msgs/msg/Twist'); this.laneIn = { err: null, t: -9, light: 'none' }; this.unLane = [B.subscribe(this.nn('/lane_follower'), this.rt('lane_error'), 'std_msgs/msg/Float64', (m) => { this.laneIn.err = +m.data; this.laneIn.t = this.t; }), B.subscribe(this.nn('/lane_follower'), this.rt('traffic_light'), 'std_msgs/msg/String', (m) => { this.laneIn.light = String(m.data); })]; if (this.beh.nav) this.setBeh('nav', false); }
+      else { (this.unLane || []).forEach(u => u()); B.removeNode(this.nn('/lane_follower')); this.teleop(0, 0, 0); }
     }
     if (k === 'nav') {
-      if (on) { this.node('/navigator', 'behavior', [['max_vel', 0.4, 'double', [0.05, 1.0]], ['lookahead', 0.3, 'double', [0.1, 1]], ['goal_tolerance', 0.05, 'double', [0.01, 0.5]]]); B.advertise('/navigator', '/cmd_vel', 'geometry_msgs/msg/Twist'); B.advertise('/navigator', '/plan', 'nav_msgs/msg/Path'); this.unNav = [B.subscribe('/navigator', '/goal_pose', 'geometry_msgs/msg/PoseStamped', (m) => this.onGoal(m)), B.subscribe('/navigator', '/odom', 'nav_msgs/msg/Odometry', () => {}), B.subscribe('/navigator', '/scan', 'sensor_msgs/msg/LaserScan', () => {})]; if (this.beh.lane) this.setBeh('lane', false); }
-      else { (this.unNav || []).forEach(u => u()); B.removeNode('/navigator'); this.goal = null; this.path = null; this.navState = 'idle'; }
+      if (on) { this.node(this.nn('/navigator'), 'behavior', [['max_vel', 0.4, 'double', [0.05, 1.0]], ['lookahead', 0.3, 'double', [0.1, 1]], ['goal_tolerance', 0.05, 'double', [0.01, 0.5]]]); B.advertise(this.nn('/navigator'), this.rt('cmd_vel'), 'geometry_msgs/msg/Twist'); B.advertise(this.nn('/navigator'), this.rt('plan'), 'nav_msgs/msg/Path'); this.unNav = [B.subscribe(this.nn('/navigator'), this.rt('goal_pose'), 'geometry_msgs/msg/PoseStamped', (m) => this.onGoal(m)), B.subscribe(this.nn('/navigator'), this.rt('odom'), 'nav_msgs/msg/Odometry', () => {}), B.subscribe(this.nn('/navigator'), this.rt('scan'), 'sensor_msgs/msg/LaserScan', () => {})]; if (this.beh.lane) this.setBeh('lane', false); }
+      else { (this.unNav || []).forEach(u => u()); B.removeNode(this.nn('/navigator')); this.goal = null; this.path = null; this.navState = 'idle'; }
     }
     this.event('behavior', { k, on }); SnoUI.refreshTab('control');
   }
   sendGoal(x, y, yaw) {
     if (!this.beh.nav) this.setBeh('nav', true);
-    if (!this.bus.nodes.has('/goal_tool')) { this.bus.addNode('/goal_tool', 'tool'); this.bus.advertise('/goal_tool', '/goal_pose', 'geometry_msgs/msg/PoseStamped'); }
+    if (!this.bus.nodes.has(this.nn('/goal_tool'))) { this.bus.addNode(this.nn('/goal_tool'), 'tool'); this.bus.advertise(this.nn('/goal_tool'), this.rt('goal_pose'), 'geometry_msgs/msg/PoseStamped'); }
     const yw = yaw == null ? Math.atan2(y - this.y, x - this.x) : yaw;
-    this.pub('/goal_tool', '/goal_pose', 'geometry_msgs/msg/PoseStamped', { header: { stamp: stampNow(), frame_id: 'map' }, pose: { position: { x: +x.toFixed(3), y: +y.toFixed(3), z: 0 }, orientation: { x: 0, y: 0, z: Math.sin(yw / 2), w: Math.cos(yw / 2) } } });
+    this.pub(this.nn('/goal_tool'), this.rt('goal_pose'), 'geometry_msgs/msg/PoseStamped', { header: { stamp: stampNow(), frame_id: 'map' }, pose: { position: { x: +x.toFixed(3), y: +y.toFixed(3), z: 0 }, orientation: { x: 0, y: 0, z: Math.sin(yw / 2), w: Math.cos(yw / 2) } } });
   }
   onGoal(m) {
     const p = m.pose.position, o = m.pose.orientation, yaw = 2 * Math.atan2(o.z || 0, o.w == null ? 1 : o.w);
@@ -430,7 +461,7 @@ class LimoSim extends SnoSim {
     this.lastPlanT = this.t;
     if (!path) { this.navState = 'no_path'; this.path = null; if (announce) this.lastWarn = 'No path: the goal is inside or too close to an obstacle.'; this.event('nav_fail'); return; }
     this.path = path; this.pi = 0; this.navState = 'driving'; this.lastWarn = '';
-    this.pub('/navigator', '/plan', 'nav_msgs/msg/Path', { header: { stamp: stampNow(), frame_id: 'map' }, poses: path.map(([x, y]) => ({ header: { stamp: stampNow(), frame_id: 'map' }, pose: { position: { x: +x.toFixed(3), y: +y.toFixed(3), z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } } })) });
+    this.pub(this.nn('/navigator'), this.rt('plan'), 'nav_msgs/msg/Path', { header: { stamp: stampNow(), frame_id: 'map' }, poses: path.map(([x, y]) => ({ header: { stamp: stampNow(), frame_id: 'map' }, pose: { position: { x: +x.toFixed(3), y: +y.toFixed(3), z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } } })) });
   }
   /* ---------- per-step: the base driver turns /cmd_vel into wheel speeds; physics does the rest ---------- */
   step(dt) {
@@ -502,7 +533,11 @@ class LimoSim extends SnoSim {
     O.v = v; O.vy = vy; O.w = w;
     this.wheelA = (this.q.rear_left_wheel_joint + this.q.rear_right_wheel_joint) / 2 || 0;
     // bumps: the chassis touching a wall or an obstacle
-    let hit = null; for (let i = 0; i < this.world.nc; i++) { const k = this.world.C[i]; if (k.a.s === rb && k.a.tag === 'chassis' && k.b.static && k.fn > 0.3) { hit = 'obstacle'; break; } }
+    let hit = null;
+    for (let i = 0; i < this.world.nc; i++) {
+      const k = this.world.C[i], mine = k.a.s === rb ? k.a : k.b.s === rb ? k.b : null; if (!mine || mine.tag !== 'chassis' || !(k.fn > 0.3)) continue;
+      const other = mine === k.a ? k.b : k.a; if (other.static) { hit = 'obstacle'; break; } if (other.s && other.s.robot && other.s !== rb) { hit = 'robot'; break; }
+    }
     this.bumping = hit; if (hit && this.t - this.bumpT > 0.7) { this.bumps++; this.bumpT = this.t; Sound.play('bump'); this.event('bump', hit); }
     if (dt > 0) {
       const d = Math.hypot(this.x - ox, this.y - oy), live = this.cmdLive(this.P0('cmd_timeout'));
@@ -526,7 +561,7 @@ class LimoSim extends SnoSim {
     if (this.every('scan', dt, 0.1)) this.scan();
     // lane + light detector (camera)
     if (this.lane && this.every('lane', dt, 1 / 15)) this.laneDetect();
-    if (this.beh.slam && this.every('map', dt, Math.max(0.2, this.P('/slam_toolbox', 'map_update_interval') || 1))) this.pubMap();
+    if (this.beh.slam && this.every('map', dt, Math.max(0.2, this.P(this.pn('slam'), 'map_update_interval') || 1))) this.pubMap();
     if (this.beh.lane) this.laneFollow();
     if (this.beh.nav) this.navStep(dt);
     this.behExtra(dt);
@@ -534,15 +569,15 @@ class LimoSim extends SnoSim {
   behExtra() { }
   scan() {
     if (!this.procs.lidar) { this.ranges.fill(Infinity); return; }
-    const maxR = this.P('/ydlidar_node', 'range_max'), L = this.kin.T.laser_link || this.Tb, ox = L[3], oy = L[7], n = 360, inc = 2 * Math.PI / n;
+    const maxR = this.P(this.pn('lidar'), 'range_max'), L = this.kin.T.laser_link || this.Tb, ox = L[3], oy = L[7], n = 360, inc = 2 * Math.PI / n;
     for (let i = 0; i < n; i++) { const r = this.cw.raycast(ox, oy, this.th - Math.PI + i * inc, maxR); this.ranges[i] = r < 0.1 ? 0.1 : r; }
     this.extraScan(ox, oy, inc, maxR);
-    this.pub('/ydlidar_node', this.tn.scan, 'sensor_msgs/msg/LaserScan', { header: { stamp: stampNow(), frame_id: String(this.P('/ydlidar_node', 'frame_id') || '') }, angle_min: -3.141593, angle_max: +(Math.PI - inc).toFixed(6), angle_increment: +inc.toFixed(6), time_increment: 0, scan_time: 0.1, range_min: 0.1, range_max: maxR, ranges: this.ranges.map(r => Number.isFinite(r) ? +r.toFixed(3) : Infinity), intensities: [] });
+    this.pub(this.pn('lidar'), this.tn.scan, 'sensor_msgs/msg/LaserScan', { header: { stamp: stampNow(), frame_id: String(this.P(this.pn('lidar'), 'frame_id') || '') }, angle_min: -3.141593, angle_max: +(Math.PI - inc).toFixed(6), angle_increment: +inc.toFixed(6), time_increment: 0, scan_time: 0.1, range_min: 0.1, range_max: maxR, ranges: this.ranges.map(r => Number.isFinite(r) ? +r.toFixed(3) : Infinity), intensities: [] });
   }
   extraScan() { }
   onSlamScan(m) {
-    const fr = (m.header && m.header.frame_id) || '', Tl = this.lookup(this.kin.root, fr);
-    if (!Tl) { this.warnEvery('slam_tf', 3, '/slam_toolbox', `Failed to compute laser pose, aborting initialization ("${fr || '(empty)'}" passed to lookupTransform argument source_frame does not exist. )`); return; }
+    const fr = (m.header && m.header.frame_id) || '', Tl = this.lookup(this.baseFrames().base, fr);
+    if (!Tl) { this.warnEvery('slam_tf', 3, this.pn('slam'), `Failed to compute laser pose, aborting initialization ("${fr || '(empty)'}" passed to lookupTransform argument source_frame does not exist. )`); return; }
     const Tw = K3.mul(K3.fromRPY(this.x, this.y, 0, 0, 0, this.th), Tl);
     this.slam.update(Tw[3], Tw[7], Math.atan2(Tw[4], Tw[0]), m.ranges.map(r => r == null ? Infinity : r), m.angle_increment, m.angle_min, m.range_max);
     if (this.fix) this.fix.stats.slam++;
@@ -552,10 +587,10 @@ class LimoSim extends SnoSim {
   pubMap() {
     const g = this.slam, data = new Array(g.w * g.h);
     for (let j = 0; j < g.h; j++) for (let i = 0; i < g.w; i++) data[j * g.w + i] = g.cell(i, j);
-    this.pub('/slam_toolbox', this.tn.map || '/map', 'nav_msgs/msg/OccupancyGrid', { header: { stamp: stampNow(), frame_id: 'map' }, info: { map_load_time: stampNow(), resolution: g.res, width: g.w, height: g.h, origin: { position: { x: 0, y: 0, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } } }, data });
+    this.pub(this.pn('slam'), this.tn.map || this.rt('map'), 'nav_msgs/msg/OccupancyGrid', { header: { stamp: stampNow(), frame_id: 'map' }, info: { map_load_time: stampNow(), resolution: g.res, width: g.w, height: g.h, origin: { position: { x: 0, y: 0, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } } }, data });
   }
   laneDetect() {
-    const la = this.P('/lane_detector', 'lookahead') || 0.3, px = this.x + Math.cos(this.th) * la, py = this.y + Math.sin(this.th) * la, P = this.lane;
+    const la = this.P(this.nn('/lane_detector'), 'lookahead') || 0.3, px = this.x + Math.cos(this.th) * la, py = this.y + Math.sin(this.th) * la, P = this.lane;
     let bi = this.st.laneIdx, bd = Infinity;
     const scan = (i0, n) => { for (let k = 0; k < n; k++) { const i = ((i0 + k) % P.length + P.length) % P.length, d = (P[i][0] - px) ** 2 + (P[i][1] - py) ** 2; if (d < bd) { bd = d; bi = i; } } };
     if (bi < 0) scan(0, P.length); else scan(bi - 40, 81);
@@ -564,7 +599,7 @@ class LimoSim extends SnoSim {
     const found = dist < 0.28 && align > 0.35;
     if (found) {
       const err = -Math.sin(this.th) * (P[bi][0] - px) + Math.cos(this.th) * (P[bi][1] - py);
-      this.laneErr = err; this.pub('/lane_detector', '/lane_error', 'std_msgs/msg/Float64', { data: +err.toFixed(4) });
+      this.laneErr = err; this.pub(this.nn('/lane_detector'), this.rt('lane_error'), 'std_msgs/msg/Float64', { data: +err.toFixed(4) });
       if (this.st.laneIdx >= 0) { let di = bi - this.st.laneIdx; if (di < -P.length / 2) di += P.length; if (di > P.length / 2) di -= P.length; if (di > 0 && di < 30 && dist < 0.15) { this.st.lap += di * 0.02; if (this.st.lap >= P.length * 0.02 * 0.98) this.complete('m7'); } }
     } else this.laneErr = null;
     this.st.laneIdx = bi;
@@ -572,10 +607,10 @@ class LimoSim extends SnoSim {
     const Lg = this.A.light, dx = Lg.x - this.x, dy = Lg.y - this.y, dd = Math.hypot(dx, dy), ang = Math.abs(wrapPi(Math.atan2(dy, dx) - this.th));
     const seen = dd < 1.5 && ang < 1.15 && Math.cos(this.th) > 0.5;
     this.lightSeen = seen ? this.light.s : 'none';
-    if (this.every('tl', 1 / 15, 0.2)) this.pub('/lane_detector', '/traffic_light', 'std_msgs/msg/String', { data: this.lightSeen });
+    if (this.every('tl', 1 / 15, 0.2)) this.pub(this.nn('/lane_detector'), this.rt('traffic_light'), 'std_msgs/msg/String', { data: this.lightSeen });
   }
   laneFollow() {
-    const L = this.laneIn, sp = this.P('/lane_follower', 'speed'), kp = this.P('/lane_follower', 'kp');
+    const L = this.laneIn, sp = this.P(this.nn('/lane_follower'), 'speed'), kp = this.P(this.nn('/lane_follower'), 'kp');
     let v = 0, w = 0;
     if (L && L.err != null && this.t - L.t < 0.4) {
       v = sp; w = clampN(kp * L.err, -2.5, 2.5);
@@ -583,7 +618,7 @@ class LimoSim extends SnoSim {
       if ((L.light === 'red' || L.light === 'yellow') && stopD > 0.02 && stopD < 0.45) v = 0, w = 0;
       else if ((L.light === 'red') && stopD > 0.45 && stopD < 0.8) v = sp * clampN((stopD - 0.45) / 0.35, 0.25, 1);
     }
-    this.pub('/lane_follower', '/cmd_vel', 'geometry_msgs/msg/Twist', { linear: { x: +v.toFixed(3), y: 0, z: 0 }, angular: { x: 0, y: 0, z: +w.toFixed(3) } });
+    this.pub(this.nn('/lane_follower'), this.rt('cmd_vel'), 'geometry_msgs/msg/Twist', { linear: { x: +v.toFixed(3), y: 0, z: 0 }, angular: { x: 0, y: 0, z: +w.toFixed(3) } });
   }
   lightStep(dt) {
     if (!this.A.light) return;
@@ -593,7 +628,7 @@ class LimoSim extends SnoSim {
   }
   navStep(dt) {
     if (!this.goal || (!this.path && !this.docking && !this.escape) || this.navState === 'arrived') return;
-    const g = this.goal, tol = this.P('/navigator', 'goal_tolerance') || 0.05, vmax = this.P('/navigator', 'max_vel') || 0.4, la = this.P('/navigator', 'lookahead') || 0.3;
+    const g = this.goal, tol = this.P(this.nn('/navigator'), 'goal_tolerance') || 0.05, vmax = this.P(this.nn('/navigator'), 'max_vel') || 0.4, la = this.P(this.nn('/navigator'), 'lookahead') || 0.3;
     if (this.docking) return this.dock(g);
     if (this.escape) {
       const e = this.escape; e.t += dt;
@@ -632,30 +667,31 @@ class LimoSim extends SnoSim {
     const v = clampN(1.5 * along, 0.03, 0.15), w = clampN(2.5 * ey + (this.mode === 'mecanum' ? 0 : 6 * lat), -0.5, 0.5);
     return this.cmdNav(v, this.mode === 'mecanum' ? clampN(2 * lat, -0.1, 0.1) : 0, w);
   }
-  cmdNav(vx, vy, w) { this.pub('/navigator', '/cmd_vel', 'geometry_msgs/msg/Twist', { linear: { x: +vx.toFixed(3), y: +vy.toFixed(3), z: 0 }, angular: { x: 0, y: 0, z: +w.toFixed(3) } }); }
+  cmdNav(vx, vy, w) { this.pub(this.nn('/navigator'), this.rt('cmd_vel'), 'geometry_msgs/msg/Twist', { linear: { x: +vx.toFixed(3), y: +vy.toFixed(3), z: 0 }, angular: { x: 0, y: 0, z: +w.toFixed(3) } }); }
   publish(dt) {
-    const c = '/limo_base', tn = this.tn;
+    const c = this.pn('base'), tn = this.tn, bf = this.baseFrames();
     if (!this.procs.base) { this.publishExtra(dt); return; }
     if (this.every('odom', dt, 0.05)) {
       // /odom and odom -> base_footprint come from the wheel encoders; localization (SLAM or the nav stack) adds map -> odom
       const st = stampNow(), O = this.odom, qz = Math.sin(O.th / 2), qw = Math.cos(O.th / 2), To = K3.fromRPY(O.x, O.y, 0, 0, 0, O.th);
-      this.pub(c, tn.odom, 'nav_msgs/msg/Odometry', { header: { stamp: st, frame_id: 'odom' }, child_frame_id: 'base_footprint', pose: { pose: { position: { x: +O.x.toFixed(4), y: +O.y.toFixed(4), z: 0 }, orientation: { x: 0, y: 0, z: qz, w: qw } }, covariance: zeros36() }, twist: { twist: { linear: { x: +O.v.toFixed(4), y: +O.vy.toFixed(4), z: 0 }, angular: { x: 0, y: 0, z: +O.w.toFixed(4) } }, covariance: zeros36() } });
-      this.pub(c, '/tf', 'tf2_msgs/msg/TFMessage', this.tfMsg([['odom', 'base_footprint', To]]));
-      const loc = this.beh.slam ? '/slam_toolbox' : this.beh.nav ? '/navigator' : null; if (loc) this.pub(loc, '/tf', 'tf2_msgs/msg/TFMessage', this.tfMsg([['map', 'odom', this.mapToOdom()]]));
+      this.pub(c, tn.odom, 'nav_msgs/msg/Odometry', { header: { stamp: st, frame_id: bf.odom }, child_frame_id: bf.base, pose: { pose: { position: { x: +O.x.toFixed(4), y: +O.y.toFixed(4), z: 0 }, orientation: { x: 0, y: 0, z: qz, w: qw } }, covariance: zeros36() }, twist: { twist: { linear: { x: +O.v.toFixed(4), y: +O.vy.toFixed(4), z: 0 }, angular: { x: 0, y: 0, z: +O.w.toFixed(4) } }, covariance: zeros36() } });
+      this.pub(c, '/tf', 'tf2_msgs/msg/TFMessage', this.tfMsg([[bf.odom, bf.base, To]]));
+      const loc = this.locNode(), lo = loc && this.locOdom(); if (lo) this.pub(loc, '/tf', 'tf2_msgs/msg/TFMessage', this.tfMsg([['map', lo, this.mapToOdom()]]));
     }
     if (this.every('imu', dt, 0.05)) {
       const rb = this.rb, T = rb.T[0], v = [rb.v[3], rb.v[4], rb.v[5]], p = this.imuPrev, ddt = p ? Math.max(1e-3, this.t - p.t) : 1, a = p ? [(v[0] - p.v[0]) / ddt, (v[1] - p.v[1]) / ddt, (v[2] - p.v[2]) / ddt + 9.81] : [0, 0, 9.81]; this.imuPrev = { t: this.t, v };
       const Ti = K3.inv(T), wb = K3.rot(Ti, rb.v[0], rb.v[1], rb.v[2]), ab = K3.rot(Ti, a[0], a[1], a[2]), q = K3.quat(T), nz = this.noise ? this.noise.imu : 0, rn = () => nz * (Math.random() * 2 - 1);
-      this.pub(c, tn.imu, 'sensor_msgs/msg/Imu', { header: { stamp: stampNow(), frame_id: 'imu_link' }, orientation: q, orientation_covariance: new Array(9).fill(0), angular_velocity: { x: +(wb[0] + rn() * 0.05).toFixed(4), y: +(wb[1] + rn() * 0.05).toFixed(4), z: +(wb[2] + rn() * 0.05).toFixed(4) }, angular_velocity_covariance: new Array(9).fill(0), linear_acceleration: { x: +(ab[0] + rn()).toFixed(3), y: +(ab[1] + rn()).toFixed(3), z: +(ab[2] + rn()).toFixed(3) }, linear_acceleration_covariance: new Array(9).fill(0) });
+      this.pub(c, tn.imu, 'sensor_msgs/msg/Imu', { header: { stamp: stampNow(), frame_id: this.F('imu_link') }, orientation: q, orientation_covariance: new Array(9).fill(0), angular_velocity: { x: +(wb[0] + rn() * 0.05).toFixed(4), y: +(wb[1] + rn() * 0.05).toFixed(4), z: +(wb[2] + rn() * 0.05).toFixed(4) }, angular_velocity_covariance: new Array(9).fill(0), linear_acceleration: { x: +(ab[0] + rn()).toFixed(3), y: +(ab[1] + rn()).toFixed(3), z: +(ab[2] + rn()).toFixed(3) }, linear_acceleration_covariance: new Array(9).fill(0) });
     }
-    if (this.every('status', dt, 0.1)) this.pub(c, tn.status, 'limo_msgs/msg/LimoStatus', { header: { stamp: stampNow(), frame_id: 'base_link' }, vehicle_state: this.bumping ? 1 : 0, control_mode: 1, battery_voltage: +(12.2 - this.t * 0.0004).toFixed(2), error_code: 0, motion_mode: LIMO_MODES.find(m => m[0] === this.mode)[3] });
+    if (this.every('status', dt, 0.1)) this.pub(c, tn.status, 'limo_msgs/msg/LimoStatus', { header: { stamp: stampNow(), frame_id: this.F('base_link') }, vehicle_state: this.bumping ? 1 : 0, control_mode: 1, battery_voltage: +(12.2 - this.t * 0.0004).toFixed(2), error_code: 0, motion_mode: LIMO_MODES.find(m => m[0] === this.mode)[3] });
     this.publishExtra(dt);
   }
   publishExtra() { }
   // localization: the map -> odom correction that makes odom + correction = the robot's true pose
   mapToOdom() { const O = this.odom; return K3.mul(K3.fromRPY(this.x, this.y, 0, 0, 0, this.th), K3.inv(K3.fromRPY(O.x, O.y, 0, 0, 0, O.th))); }
   frames() {
-    const out = new Set(['map', 'odom', this.kin.root, ...this.kin.links]); this.tfStatic.forEach(m => m.forEach((v, c) => { out.add(c); out.add(v.parent); }));
+    const bf = this.baseFrames(), pre = this.rspPrefix() || '';
+    const out = new Set(['map', bf.odom, bf.base, ...this.kin.links.map(l => pre + l)]); this.tfStatic.forEach(m => m.forEach((v, c) => { out.add(c); out.add(v.parent); }));
     return [...out].filter(f => this.poseOf(f));
   }
   lookup(a, b) { const A = this.poseOf(a), B = this.poseOf(b); return A && B ? K3.mul(K3.inv(A), B) : null; }
@@ -709,6 +745,12 @@ class LimoSim extends SnoSim {
   }
   /* ---------- 3D ---------- */
   buildScene(view, T) {
+    this.buildRobot(view, T); this.buildArena(view, T);
+    view.onClick = (p) => { const A = this.A; if (p[0] < 0 || p[1] < 0 || p[0] > A.W || p[1] > A.H) return; this.sendGoal(p[0], p[1]); Sound.play('tap'); this.event('click_goal'); };
+    this.buildExtra(view, T);
+  }
+  // the robot: its model (with the wheel variants), lidar points, planned path, goal marker, and its camera
+  buildRobot(view, T, o = {}) {
     this.view3 = view; const mats = view.mats;
     this.model = snoBuildModel(T, this.kin, this.desc.visuals, mats); view.world.add(this.model.root);
     // wheel variants: mecanum rollers and track belts
@@ -724,7 +766,19 @@ class LimoSim extends SnoSim {
     const tm = new T.MeshStandardMaterial({ map: tex, roughness: 0.9 });
     for (const sy of [1, -1]) { const b = new T.Group(); const box = new T.Mesh(new T.BoxGeometry(0.31, 0.05, 0.09), tm); box.castShadow = true; b.add(box); b.position.set(0, sy * LIMO_DIM.track / 2, 0.0); this.model.links.base_link.add(b); this.wheelParts.tracks.push(b); }
     this.applyModeVisuals();
-    // arena
+    // helpers: lidar points, trail, path, goal
+    const pg = new T.BufferGeometry(); pg.setAttribute('position', new T.Float32BufferAttribute(new Float32Array(360 * 3), 3));
+    // the points move every frame, so the geometry's bounding sphere (taken once, at the origin) must not cull them
+    this.lidarPts = new T.Points(pg, new T.PointsMaterial({ color: o.ray || 0xff3355, size: 0.035 })); this.lidarPts.frustumCulled = false; view.helpers.add(this.lidarPts);
+    this.pathLine = snoLine(T, o.path || 0x2f6fd0); view.helpers.add(this.pathLine);
+    const gm = o.goalM || 'blue'; this.goalMark = new T.Group(); this.goalMark.add(snoMesh(T, { s: 'cyl', size: [0.08, 0.006], xyz: [0, 0, 0.003], m: gm }, mats)); this.goalMark.add(snoMesh(T, { s: 'box', size: [0.12, 0.02, 0.008], xyz: [0.06, 0, 0.01], m: gm }, mats)); view.helpers.add(this.goalMark); this.goalMark.visible = false;
+    this.showRays = true;
+    if (o.pip !== false) view.addPip(this.model.links.camera_link, { label: o.pipLabel || 'front depth camera', vfov: 58, near: 0.03, far: 5, depth: false });
+    this.camCap = view.addCamera(this.model.links.camera_link, LIMO_CAM);
+  }
+  // the arena: floor, walls, buildings, trees and cones, the traffic light, ArUco markers and the balls
+  buildArena(view, T) {
+    const mats = view.mats;
     const A = this.A, flo = snoTex(T, 1536, Math.round(1536 * A.H / A.W), (g, w, hh) => this.drawFloor(g, w, hh));
     const floor = new T.Mesh(new T.PlaneGeometry(A.W, A.H), new T.MeshStandardMaterial({ map: flo, roughness: 0.92 })); floor.position.set(A.W / 2, A.H / 2, 0.001); floor.receiveShadow = true; view.world.add(floor);
     const wallM = mats.white;
@@ -754,16 +808,6 @@ class LimoSim extends SnoSim {
       pl.position.set(M.x + c * 0.001, M.y + sn * 0.001, ARUCO_Z); pl.receiveShadow = true; pl.userData.marker = M.id; view.world.add(pl);
     });
     this.ballMesh = (this.balls || []).map(b => { const mat = b.color === 'magenta' ? new T.MeshStandardMaterial({ color: new T.Color('#D946EF').convertSRGBToLinear(), roughness: 0.45, metalness: 0.02 }) : mats[b.color]; const m = snoMesh(T, { s: 'sph', size: [BALL_R], m: mat }, mats); m.userData.obj = b; view.world.add(m); return m; });
-    // helpers: lidar points, trail, path, goal
-    const pg = new T.BufferGeometry(); pg.setAttribute('position', new T.Float32BufferAttribute(new Float32Array(360 * 3), 3));
-    this.lidarPts = new T.Points(pg, new T.PointsMaterial({ color: 0xff3355, size: 0.035 })); view.helpers.add(this.lidarPts);
-    this.pathLine = snoLine(T, 0x2f6fd0); view.helpers.add(this.pathLine);
-    this.goalMark = new T.Group(); this.goalMark.add(snoMesh(T, { s: 'cyl', size: [0.08, 0.006], xyz: [0, 0, 0.003], m: 'blue' }, mats)); this.goalMark.add(snoMesh(T, { s: 'box', size: [0.12, 0.02, 0.008], xyz: [0.06, 0, 0.01], m: 'blue' }, mats)); view.helpers.add(this.goalMark);
-    this.showRays = true;
-    view.addPip(this.model.links.camera_link, { label: 'front depth camera', vfov: 58, near: 0.03, far: 5, depth: false });
-    this.camCap = view.addCamera(this.model.links.camera_link, LIMO_CAM);
-    view.onClick = (p) => { if (p[0] < 0 || p[1] < 0 || p[0] > A.W || p[1] > A.H) return; this.sendGoal(p[0], p[1]); Sound.play('tap'); this.event('click_goal'); };
-    this.buildExtra(view, T);
   }
   buildExtra() { }
   applyModeVisuals() {
@@ -792,15 +836,17 @@ class LimoSim extends SnoSim {
     if (this.ballMesh) this.ballMesh.forEach((m, i) => { const M = this.balls[i].sys.T[0], q = K3.quat(M); m.position.set(M[3], M[7], M[11]); m.quaternion.set(q.x, q.y, q.z, q.w); });
     if (this.trackTex) this.trackTex.offset.y = -this.wheelA * LIMO_DIM.wr * 3 / 0.3;
     if (this.lamps) this.lamps.forEach(([c, m]) => { m.emissiveIntensity = this.light.s === c ? 1.6 : 0.05; });
-    const pa = this.lidarPts.geometry.attributes.position, L = this.kin.T.laser_link, inc = 2 * Math.PI / 360; let n = 0;
+    const pa = this.lidarPts.geometry.attributes.position, O = this.scanOrigin(), inc = 2 * Math.PI / 360; let n = 0;
     this.lidarPts.visible = this.showRays;
-    if (this.showRays && L) { for (let i = 0; i < 360; i++) { const r = this.ranges[i]; if (!Number.isFinite(r)) continue; const a = this.th - Math.PI + i * inc; pa.setXYZ(n++, L[3] + r * Math.cos(a), L[7] + r * Math.sin(a), L[11]); } }
+    if (this.showRays && O) { for (let i = 0; i < 360; i++) { const r = this.ranges[i]; if (!Number.isFinite(r)) continue; const a = O[3] - Math.PI + i * inc; pa.setXYZ(n++, O[0] + r * Math.cos(a), O[1] + r * Math.sin(a), O[2]); } }
     pa.needsUpdate = true; this.lidarPts.geometry.setDrawRange(0, n);
     if (this.path && this.navState !== 'arrived') { snoSetLine(this.pathLine, [[this.x, this.y], ...this.path.slice(this.pi + 1)], 0.012); this.pathLine.visible = true; } else this.pathLine.visible = false;
     if (this.goal && this.navState !== 'arrived') { this.goalMark.visible = true; this.goalMark.position.set(this.goal.x, this.goal.y, 0); this.goalMark.rotation.z = this.goal.yaw; } else this.goalMark.visible = false;
     this.syncExtra(view);
   }
   syncExtra() { }
+  // where the lidar points are drawn from: [x, y, z, yaw] of the lidar (a robot in a fleet asks TF where its scan's frame is)
+  scanOrigin() { const L = this.kin.T.laser_link; return L ? [L[3], L[7], L[11], this.th] : null; }
   tools() { return [['Lidar', 'radio', this.showRays, () => { this.showRays = !this.showRays; }, 'Show lidar points'], ['Depth', 'layers', this.view3 && this.view3.pips[0] ? this.view3.pips[0].depth : false, () => { const p = this.view3 && this.view3.pips.find(x => x.label.includes('front')); if (p) { p.depth = !p.depth; this.view3.pipOn = true; this.event('depth', p.depth); } }, 'Switch the front camera between colour and depth']]; }
   onKey(e, up, release) {
     if (release) { this.keys = {}; if (this._tele && (this._tele.vx || this._tele.vy || this._tele.wz)) this.teleop(0, 0, 0); return false; }
@@ -844,7 +890,7 @@ class LimoSim extends SnoSim {
   controlExtra() { }
   tickTab(tab) {
     const root = SnoUI.root; if (!root || tab !== 'control') { if (root && tab === 'arm' && this.tickArm) this.tickArm(root); return; }
-    const el = $('.sno-read', root); if (el) { const T = this.bus.topics.get('/cmd_vel'), act = this.bus.active('/cmd_vel'), m = T && T.last && (T.last.twist || T.last); el.innerHTML = `/cmd_vel ${act ? `<span style="color:var(--term-green)">● from ${esc(T.lastFrom || '')}</span>` : '<span style="color:var(--term-dim)">○ idle</span>'}<br>linear.x <b>${m ? pyFloat(+(+m.linear.x).toFixed(2)) : '0.0'}</b>  linear.y <b>${m ? pyFloat(+(+m.linear.y).toFixed(2)) : '0.0'}</b>  angular.z <b>${m ? pyFloat(+(+m.angular.z).toFixed(2)) : '0.0'}</b><br>/limo_status motion_mode <b>${LIMO_MODES.find(x => x[0] === this.mode)[3]}</b>${this.beh.nav ? `  ·  nav <b>${esc(this.navState)}</b>` : ''}${this.beh.slam ? `  ·  mapped <b>${Math.round((this.coverage || 0) * 100)}%</b>` : ''}${this.lane ? `  ·  lane_error <b>${this.laneErr == null ? 'lost' : this.laneErr.toFixed(3)}</b>` : ''}${this.lastWarn ? `<br><span style="color:var(--term-yellow)">${esc(this.lastWarn)}</span>` : ''}`; }
+    const el = $('.sno-read', root); if (el) { const T = this.bus.topics.get(this.rt('cmd_vel')), act = this.bus.active(this.rt('cmd_vel')), m = T && T.last && (T.last.twist || T.last); el.innerHTML = `/cmd_vel ${act ? `<span style="color:var(--term-green)">● from ${esc(T.lastFrom || '')}</span>` : '<span style="color:var(--term-dim)">○ idle</span>'}<br>linear.x <b>${m ? pyFloat(+(+m.linear.x).toFixed(2)) : '0.0'}</b>  linear.y <b>${m ? pyFloat(+(+m.linear.y).toFixed(2)) : '0.0'}</b>  angular.z <b>${m ? pyFloat(+(+m.angular.z).toFixed(2)) : '0.0'}</b><br>/limo_status motion_mode <b>${LIMO_MODES.find(x => x[0] === this.mode)[3]}</b>${this.beh.nav ? `  ·  nav <b>${esc(this.navState)}</b>` : ''}${this.beh.slam ? `  ·  mapped <b>${Math.round((this.coverage || 0) * 100)}%</b>` : ''}${this.lane ? `  ·  lane_error <b>${this.laneErr == null ? 'lost' : this.laneErr.toFixed(3)}</b>` : ''}${this.lastWarn ? `<br><span style="color:var(--term-yellow)">${esc(this.lastWarn)}</span>` : ''}`; }
     const cv = $('.minimap', root); if (cv) this.drawMap(cv);
   }
   drawMap(cv) {

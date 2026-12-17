@@ -2,7 +2,7 @@
 // Each ticket starts the robot with a real fault in its ROS graph: a crashed driver, a bad parameter, a leftover remap,
 // mismatched QoS, a missing transform, a wrong frame_id or the wrong message type. You find the cause and fix it from
 // the terminal with ros2 commands, the way you would on a real robot. A ticket's setup is the robot's start-up
-// configuration (see LimoSim.restoreRobot, AinexSim.restoreRobot, R1Sim.restoreRobot and CobotSim.restoreRobot); its check reads the live simulation, so any fix
+// configuration (see LimoSim.restoreRobot, AinexSim.restoreRobot, R1Sim.restoreRobot, CobotSim.restoreRobot and FleetSim.restoreRobot); its check reads the live simulation, so any fix
 // that works, counts.
 const FIX_TICKETS = {
   limo: [
@@ -293,6 +293,38 @@ const FIX_TICKETS = {
       debrief: "A single camera can't measure distance directly. The detector knows how wide a cube is and how many pixels wide it looks: distance = focal length × real width ÷ width in pixels. With `cube_size` at 0.3 m (the foam cubes), every distance came out ten times too large, so the cube seemed to be far below the table, out of the arm's reach. Distance from a known size is cheap and handy, but only as good as the size you assume.",
     },
   ],
+  fleet: [
+    {
+      id: 'ns-lost', title: 'robot2 answers to the wrong name', level: 2, xp: 70, skills: ['namespaces', 'launch'], from: 'Kai',
+      report: "Since I edited robot2's launch file, it ignores its joystick in the Control tab. But when I published on `/cmd_vel` to test something, robot2 drove off! robot1 is fine.",
+      goal: "Put robot2's base driver back in robot2's namespace, with its frames, so its own joystick drives it again.",
+      setup: () => ({ robot2: { base: { ns: '', params: { odom_frame: 'robot2/odom', base_frame: 'robot2/base_footprint' } } } }),
+      check: (sim, st) => { const b = sim.units[1], n = b.pn('base'); return { items: [["robot2's base publishes `/robot2/odom`", !!b.procs.base && sim.bus.active('/robot2/odom', n)], ['robot2 is on the map in TF (`map` → `robot2/base_link`)', !!sim.lookup('map', 'robot2/base_link')], [`robot2 drives from its joystick (${Math.min(st.joy2, 0.5).toFixed(2)} of 0.5 m)`, st.joy2 >= 0.5]] }; },
+      hints: ["Compare the two robots' nodes: `ros2 node list`. Which LIMO node has no namespace?", 'Who listens on `/robot2/cmd_vel`, and who on `/cmd_vel`? `ros2 topic info /robot2/cmd_vel`, then `ros2 node info /limo_base`', "robot2's drivers run on robot2. Log in with `ssh robot2`, then start its bringup again with the namespace: `ros2 launch limo_bringup limo_start.launch.py namespace:=robot2`"],
+      fix: ['ssh robot2', 'ros2 launch limo_bringup limo_start.launch.py namespace:=robot2'],
+      debrief: "robot2's base driver had been started outside the launch file's namespace group, so it ran as `/limo_base` and listened on `/cmd_vel`, the name every robot uses by default. Its frames were still right, which is why TF looked fine. With two robots, a node without a namespace is a trap: whoever publishes the plain `/cmd_vel` drives it, and it clashes with any other robot that makes the same mistake. A launch file pushes a namespace onto every node in a group (`PushRosNamespace`), and `ros2 node list` shows at a glance which nodes escaped it. If you restarted only the driver by hand, you had to give it the frame names too: a node started with `ros2 run` gets none of the launch file's parameters.",
+    },
+    {
+      id: 'prefix', title: 'robot2 lost its body', level: 2, xp: 80, skills: ['TF', 'frame_prefix'], from: 'Robin',
+      report: "robot2 drives fine, but its lidar dots are gone from the 3D view and the map, and `tf2_echo map robot2/base_link` says they are not part of the same tree. robot1 looks perfect. Someone updated robot2's robot description yesterday.",
+      goal: "Get robot2's links back into the TF tree under `robot2/`, so `map` → `robot2/base_link` resolves and robot2's amcl can place its scans again.",
+      setup: () => ({ robot2: { rsp: { params: { frame_prefix: '' } } } }),
+      check: (sim) => { const b = sim.units[1]; return { items: [['`map` → `robot2/base_link` resolves', !!sim.lookup('map', 'robot2/base_link')], ["robot2's amcl places its scans again", b.amclUp()]] }; },
+      hints: ['What does robot2 publish? `ros2 topic echo /tf_static` lists every fixed link. Which ones have no robot name in front?', 'The links come from robot_state_publisher. Check its prefix: `ros2 param get /robot2/robot_state_publisher frame_prefix`', 'It reads `frame_prefix` once, at start-up, so restart it on robot2 with the prefix: `ssh robot2`, then `ros2 run robot_state_publisher robot_state_publisher --ros-args -r __ns:=/robot2 -p frame_prefix:=robot2/` (relaunching robot2\'s whole bringup with `namespace:=robot2` works too).'],
+      fix: ['ssh robot2', 'ros2 run robot_state_publisher robot_state_publisher --ros-args -r __ns:=/robot2 -p frame_prefix:=robot2/'],
+      debrief: "robot2's robot_state_publisher ran without its `frame_prefix`, so it published robot2's links as plain `base_link`, `camera_link` and so on, while the base driver still published `robot2/base_footprint` and the lidar still stamped `robot2/laser_link`. robot2's tree fell apart into pieces that did not connect: amcl could not place a single scan, and robot2 dropped off the map. Plain names would also clash with any other robot making the same mistake. In a fleet every frame needs its robot's prefix, the same one everywhere: in robot_state_publisher, in each driver's `frame_id` and in the localization parameters. One launch argument feeding all of them, as in the launch file on the Info tab, keeps them in step.",
+    },
+    {
+      id: 'wrong-eyes', title: "robot2 sees with robot1's eyes", level: 3, xp: 90, skills: ['TF', 'parameters'], from: 'Sam',
+      report: "Weird one: robot2's lidar dots are drawn around robot1, and robot2 never shows up on the map in TF. We set up robot2's lidar by copying robot1's settings file.",
+      goal: "Make robot2's scans carry robot2's own lidar frame, so they are drawn on robot2 and its amcl localizes again.",
+      setup: () => ({ robot2: { lidar: { params: { frame_id: 'robot1/laser_link' } } } }),
+      check: (sim) => { const b = sim.units[1]; return { items: [["robot2's scans are stamped with robot2's lidar frame", sim.mountOk(b, b.scanFrame)], ["robot2's amcl places its scans again", b.amclUp()]] }; },
+      hints: ["Which frame do robot2's scans claim? `ros2 topic echo /robot2/scan --once`, then look at `header.frame_id`.", 'Where does that come from? `ros2 param get /robot2/ydlidar_node frame_id`. The driver reads it once, at start-up, so `param set` cannot change it.', "Restart robot2's lidar driver on robot2 with its own frame: `ssh robot2`, then `ros2 run ydlidar_ros2_driver ydlidar_ros2_driver_node --ros-args -r __ns:=/robot2 -p frame_id:=robot2/laser_link`"],
+      fix: ['ssh robot2', 'ros2 run ydlidar_ros2_driver ydlidar_ros2_driver_node --ros-args -r __ns:=/robot2 -p frame_id:=robot2/laser_link'],
+      debrief: "robot2's lidar driver stamped every scan with `robot1/laser_link`, a frame that really exists, on the other robot. Nothing raises an error when that happens. RViz (and the 3D view here) draws a scan wherever TF puts its frame, so robot2's walls appeared around robot1. robot2's amcl could not relate those scans to robot2's base, so it dropped them and never localized. Copying a settings file between robots is the usual cause: whenever sensor data shows up in the wrong place, compare its `header.frame_id` with the robot's own prefix.",
+    },
+  ],
 };
 const fixPubs = (sim, topic) => { const T = sim.bus.topics.get(topic); return T ? T.pubs.size : 0; };
 // how far a published frame is from the sensor it should name (the lidar unless told otherwise), both relative to the robot's root
@@ -397,7 +429,7 @@ const SnoFix = {
   },
   cmdify(sim, root) {
     $$('.fix-hints code, .fix-sol code', root).forEach(c => {
-      const t = c.textContent.trim(); if (!/^ros2 /.test(t)) return;
+      const t = c.textContent.trim(); if (!/^(ros2|ssh) /.test(t)) return;
       c.classList.add('fix-cmd'); c.tabIndex = 0; c.setAttribute('role', 'button'); c.title = 'Put this command in a terminal';
       const go = () => this.toTerm(sim, t);
       c.addEventListener('click', go); c.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } });
@@ -438,7 +470,7 @@ const SnoFix = {
       ${F.solved ? `<div class="fix-done"><div class="fix-done-h">${icon('check')}<b>Fixed in ${fixTime(F.secs)}</b>${F.hints ? `<span>${F.shown ? 'with the fix shown' : `with ${F.hints} hint${F.hints > 1 ? 's' : ''}`}</span>` : '<span>no hints</span>'}</div><h4>What was wrong</h4><p>${md(tk.debrief)}</p><div class="fix-acts"></div></div>` : `<div class="fix-go"><button class="btn btn-sm btn-primary" data-a="term">${icon('terminal')}Open the terminal</button><span class="sub">${old ? `You fixed this before in ${fixTime(old.t)}.` : `Worth ${this.xp(tk, F)} XP`}</span></div>`}
       <div class="fix-goal"><h4>Fixed when</h4><p>${md(tk.goal)}</p><ul class="fix-checks">${this.checksHtml(res)}</ul><p class="fix-note"${res.note ? '' : ' hidden'}>${res.note ? md(res.note) : ''}</p></div>
       <div class="fix-log"><h4>Robot log <span>launch output, newest last</span></h4><div class="fix-logbox" data-n="40" role="log" aria-label="Robot log" tabindex="0"></div></div>
-      ${F.solved ? '' : `<div class="fix-hints"><h4>Stuck?</h4>${F.hints ? `<ol>${tk.hints.slice(0, F.hints).map(x => `<li>${md(x)}</li>`).join('')}</ol>` : '<p class="sub">Try the terminal first. Each hint costs 10 XP.</p>'}${F.shown ? `<p class="fix-sol">The fix: <code>${esc(tk.fix)}</code></p>` : ''}<div class="fix-acts">${F.hints < tk.hints.length ? `<button class="btn btn-sm" data-a="hint">${icon('ask')}Hint ${F.hints + 1} of ${tk.hints.length}</button>` : ''}${F.shown ? '' : '<button class="btn btn-sm btn-ghost" data-a="show">Show the fix</button>'}</div>${F.hints ? '<p class="sub">Click a command to put it in a terminal.</p>' : ''}</div>`}`;
+      ${F.solved ? '' : `<div class="fix-hints"><h4>Stuck?</h4>${F.hints ? `<ol>${tk.hints.slice(0, F.hints).map(x => `<li>${md(x)}</li>`).join('')}</ol>` : '<p class="sub">Try the terminal first. Each hint costs 10 XP.</p>'}${F.shown ? `<p class="fix-sol">The fix: ${[].concat(tk.fix).map(x => `<code>${esc(x)}</code>`).join(', then ')}</p>` : ''}<div class="fix-acts">${F.hints < tk.hints.length ? `<button class="btn btn-sm" data-a="hint">${icon('ask')}Hint ${F.hints + 1} of ${tk.hints.length}</button>` : ''}${F.shown ? '' : '<button class="btn btn-sm btn-ghost" data-a="show">Show the fix</button>'}</div>${F.hints ? '<p class="sub">Click a command to put it in a terminal.</p>' : ''}</div>`}`;
     if (F.solved) {
       const acts = $('.fix-done .fix-acts', w), nx = this.next(sim, tk.id);
       if (nx) { const b = h('button', { class: 'btn btn-sm btn-primary' }, `Next: ${nx.title}`); b.addEventListener('click', () => this.start(sim, nx.id)); acts.append(b); }

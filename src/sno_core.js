@@ -1,5 +1,5 @@
 /* ============================== SnoBots: 3D view, page shell and shared ROS plumbing ============================== */
-const SNO_IDS = ['ainex', 'r1', 'limo', 'cobot'];
+const SNO_IDS = ['ainex', 'r1', 'limo', 'cobot', 'fleet'];
 const SNO_THREE = 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js';
 const SnoThree = {
   p: null,
@@ -457,26 +457,28 @@ function snoHull(pts) {
 /* ------------------------------ simulator base class ------------------------------ */
 class SnoSim {
   constructor(def) {
-    this.def = def; this.id = def.id; this.bus = makeBus(); this.started = false; this.t = 0; this.tab = def.tabs[0][0];
+    this.def = def; this.id = def.id; this.bus = def.bus || makeBus(); this.started = false; this.t = 0; this.tab = def.tabs[0][0];
     this.pyLines = []; this.errLine = 0; this.rates = {}; this.selTopic = null; this.topicView = 'list';
     this.cmd = { vx: 0, vy: 0, wz: 0, t: -1e9, src: '', kind: '' };
     this.procs = {}; this.procTerm = {}; this.logs = []; this.fix = null; this.tn = {}; this.tfStatic = new Map();
-    // DDS discovery warns once on each side when a publisher and a subscription cannot agree on QoS
-    this.bus.onClash = (pub, sub, topic, policy) => {
-      const vis = (n) => { const nd = this.bus.nodes.get(n); return nd && !nd.hidden; };
-      if (vis(sub)) this.log(sub, 'WARN', `New publisher discovered on topic '${topic}', offering incompatible QoS. No messages will be received from it. Last incompatible policy: ${policy}`);
-      if (vis(pub)) this.log(pub, 'WARN', `New subscription discovered on topic '${topic}', requesting incompatible QoS. No messages will be sent to it. Last incompatible policy: ${policy}`);
-    };
+    this.bus.onClash = (pub, sub, topic, policy) => this.onBusClash(pub, sub, topic, policy);
     const self = this;
     this.ui = { termState() { if (self.tp) self.tp.state(); }, focusTab(t) { SnoUI.focusTab(t === 'graph' ? 'topics' : t, t === 'graph'); } };
     this.missionApi = { event: (t, d) => this.event(t, d) };
     this.pyHost = { bus: this.bus, missions: this.missionApi, simTime: () => this.t, saveCode: (c) => { S.sno.code[this.id] = c; save({ local: true }); }, ui: { pyLog: (t, c) => this.pyLog(t, c), pyStatus: () => this.pyStatus(), markErr: (l) => this.markErr(l), clearErr: () => this.clearErr(), imshow: (d, bin) => SnoVision.imshow(this, d, bin) } };
   }
+  // DDS discovery warns once on each side when a publisher and a subscription cannot agree on QoS
+  // (logOwner: which simulator runs that node, when several share one graph)
+  onBusClash(pub, sub, topic, policy) {
+    const vis = (n) => { const nd = this.bus.nodes.get(n); return nd && !nd.hidden; }, who = (n) => this.logOwner ? this.logOwner(n) : this;
+    if (vis(sub)) who(sub).log(sub, 'WARN', `New publisher discovered on topic '${topic}', offering incompatible QoS. No messages will be received from it. Last incompatible policy: ${policy}`);
+    if (vis(pub)) who(pub).log(pub, 'WARN', `New subscription discovered on topic '${topic}', requesting incompatible QoS. No messages will be sent to it. Last incompatible policy: ${policy}`);
+  }
   start() {
     if (this.started) return; this.started = true;
     this.bus.topic('/parameter_events', 'rcl_interfaces/msg/ParameterEvent').keep = true; this.bus.topic('/rosout', 'rcl_interfaces/msg/Log').keep = true;
     this.setupRos();
-    this.tp = new TermPanel(() => this.termCtx(), { welcome: `Connected to the ${this.def.name} simulator. ROS 2 Jazzy is sourced.\nType \`help\` for this robot's topics, or try: ros2 topic list`, chips: this.def.chips || [], rerender: () => SnoUI.renderTab() });
+    this.tp = new TermPanel(() => this.termCtx(), { welcome: this.def.welcome || `Connected to the ${this.def.name} simulator. ROS 2 Jazzy is sourced.\nType \`help\` for this robot's topics, or try: ros2 topic list`, chips: this.def.chips || [], rerender: () => SnoUI.renderTab() });
   }
   termCtx() {
     return { bus: this.bus, missions: this.missionApi, ui: this.ui, prompt: `learner@${this.id}-sim:~$`, help: this.def.help, pkgs: this.pkgs(), frames: this.frames(), graphTab: 'Topics', hist: () => S.sno.hist, saveHist: (hs) => { S.sno.hist = hs.slice(-50); save({ local: true }); }, run: (T, pkg, r) => this.run(T, pkg, r), launch: (T, pkg, r) => this.launch(T, pkg, r) };
@@ -485,12 +487,15 @@ class SnoSim {
   // a node's log line: printed in the terminal that started it, published on /rosout, kept for the Fix it log.
   // raw: true is a line from the launch system itself ([INFO] [launch]: …), 'out' is a process's own console output
   log(node, level, text, raw) {
-    const st = stampNow(), name = node.replace(/^\//, ''), line = raw === 'out' ? `[${name}] ${text}` : raw ? `[${level}] [${name}]: ${text}` : `[${level}] [${(st.sec + st.nanosec / 1e9).toFixed(9)}] [${name}]: ${text}`;
-    // in the robot's launch output a node's lines carry the process name, e.g. [limo_base_node-3]
-    const lab = !raw && this.launchLabel && !(this.procTerm && this.procTerm[node]) ? this.launchLabel[node] : '';
-    (this.logs = this.logs || []).push([level, lab ? `[${lab}] ${line}` : line]); if (this.logs.length > 240) this.logs.splice(0, 60);
+    // a node's logger is its full name with dots: /robot2/limo_base logs as [robot2.limo_base]
+    const st = stampNow(), name = raw ? node.replace(/^\//, '') : node.replace(/^\//, '').replace(/\//g, '.'), line = raw === 'out' ? `[${name}] ${text}` : raw ? `[${level}] [${name}]: ${text}` : `[${level}] [${(st.sec + st.nanosec / 1e9).toFixed(9)}] [${name}]: ${text}`;
+    // in a launch file's output a node's lines carry the process name, e.g. [limo_base_node-3] (a node started with ros2 run has none)
+    const lab = !raw && this.launchLabel ? this.launchLabel[node] || '' : '', full = lab ? `[${lab}] ${line}` : line;
+    (this.logs = this.logs || []).push([level, this.logTag ? this.logTag(full, raw) : full]); if (this.logs.length > 240) this.logs.splice(0, 60);
     if (!raw && this.bus.nodes.has(node)) this.bus.publish(node, '/rosout', 'rcl_interfaces/msg/Log', { stamp: st, level: { DEBUG: 10, INFO: 20, WARN: 30, ERROR: 40, FATAL: 50 }[level] || 20, name, msg: text, file: '', function: '', line: 0 });
-    const T = this.procTerm && this.procTerm[node]; if (T) T.print(line, level === 'ERROR' || level === 'FATAL' ? 'e' : level === 'WARN' ? 'w' : 'o');
+    // printed in the terminal that started the node, or (for the launch system's own lines) the one running the launch file
+    const T = (this.procTerm && this.procTerm[node]) || (raw && this.launchTerm) || null;
+    if (T) T.print(full, level === 'ERROR' || level === 'FATAL' ? 'e' : level === 'WARN' ? 'w' : 'o');
     if (this.onLog) this.onLog(level, line);
   }
   // `--ros-args -r from:=to -p name:=value`
@@ -505,9 +510,23 @@ class SnoSim {
     }
     return out;
   }
-  // topic names after remapping (this sim runs every node in the root namespace)
-  remapper(rules) {
-    const full = (n) => (String(n).startsWith('/') ? n : '/' + n).replace(/\/+/g, '/');
+  // ROS 2 name resolution: '/abs' stays as it is, 'rel' goes under the node's namespace, '~/priv' under the node itself
+  static resolve(name, ns = '', node = '') {
+    let s = String(name == null ? '' : name);
+    if (s === '~' || s.startsWith('~/')) s = (node || ns + '/_node') + s.slice(1);
+    else if (!s.startsWith('/')) s = (ns || '') + '/' + s;
+    return s.replace(/\/+/g, '/').replace(/(.)\/$/, '$1');
+  }
+  // a namespace as written ('robot2', '/robot2/', '/') -> '' (the root) or '/robot2'
+  static normNs(v) { const t = String(v == null ? '' : v).replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/'); return t ? '/' + t : ''; }
+  // the frame prefix a namespace gives in a launch file: '/robot2' -> 'robot2/', the root -> ''
+  static pfx(ns) { const t = SnoSim.normNs(ns); return t ? t.slice(1) + '/' : ''; }
+  // `-r __ns:=/robot2` and `-r __node:=name` among the remap rules (null when not given)
+  static nsRule(rules) { const r = (rules || []).find(([a]) => a === '__ns'); return r ? SnoSim.normNs(r[1]) : null; }
+  static nodeRule(rules) { const r = (rules || []).find(([a]) => a === '__node'); return r ? String(r[1]).replace(/^\/+/, '') : null; }
+  // topic names after remapping: both sides of a rule are resolved in the node's namespace first, as rcl does
+  remapper(rules, ns = '', node = '') {
+    const full = (n) => SnoSim.resolve(n, ns, node);
     return (name) => { const f = full(name); for (const [a, b] of rules || []) if (!a.startsWith('__') && full(a) === f) return full(b); return f; };
   }
   node(name, kind, params, opts = {}) {
@@ -528,6 +547,8 @@ class SnoSim {
     });
   }
   cmdLive(timeout) { return this.t - this.cmd.t < timeout; }
+  // the topic the on-screen joystick drives (a namespaced robot overrides it)
+  teleTopic() { return '/cmd_vel'; }
   teleop(vx, vy, wz, src = '/teleop_panel') {
     if (!this.bus.nodes.has(src)) this.node(src, 'teleop', [['publish_stamped_twist', false, 'bool']]);
     this._tele = { vx, vy, wz, src, last: this.t };
@@ -535,10 +556,10 @@ class SnoSim {
   }
   // like teleop_twist_joy: publish_stamped_twist chooses geometry_msgs/msg/Twist or TwistStamped on /cmd_vel
   teleSend(src, vx, vy, wz) {
-    const st = !!this.P(src, 'publish_stamped_twist'), type = st ? 'geometry_msgs/msg/TwistStamped' : 'geometry_msgs/msg/Twist';
-    const T = this.bus.topics.get('/cmd_vel'); if (!T || T.pubs.get(src) !== type) this.bus.advertise(src, '/cmd_vel', type);
+    const st = !!this.P(src, 'publish_stamped_twist'), type = st ? 'geometry_msgs/msg/TwistStamped' : 'geometry_msgs/msg/Twist', topic = this.teleTopic();
+    const T = this.bus.topics.get(topic); if (!T || T.pubs.get(src) !== type) this.bus.advertise(src, topic, type);
     const tw = { linear: { x: vx, y: vy, z: 0 }, angular: { x: 0, y: 0, z: wz } };
-    this.pub(src, '/cmd_vel', type, st ? { header: { stamp: stampNow(), frame_id: 'base_link' }, twist: tw } : tw);
+    this.pub(src, topic, type, st ? { header: { stamp: stampNow(), frame_id: this.F ? this.F('base_link') : 'base_link' }, twist: tw } : tw);
   }
   teleopTick() { const t = this._tele; if (t && (t.vx || t.vy || t.wz) && this.t - t.last > 0.1) { t.last = this.t; this.teleSend(t.src, t.vx, t.vy, t.wz); } }
   tfMsg(list) { const st = stampNow(); return { transforms: list.map(([parent, child, T]) => { const q = K3.quat(T); return { header: { stamp: st, frame_id: parent }, child_frame_id: child, transform: { translation: { x: T[3], y: T[7], z: T[11] }, rotation: q } }; }) }; }
@@ -560,11 +581,12 @@ class SnoSim {
     if (exe === 'tf2_echo') {
       const [src, dst] = r.slice(1); if (!src || !dst) return p('Usage: tf2_echo source_frame target_frame [echo_rate]', 'e');
       const node = '/tf2_echo'; B.addNode(node, 'cli'); const un = B.subscribe(node, '/tf', 'tf2_msgs/msg/TFMessage', () => {});
-      this.event('cmd', 'tf2_echo');
+      this.event('cmd', 'tf2_echo'); let shown = false;
       const iv = setInterval(() => {
         const fr = this.frames();
         if (!fr.includes(src) || !fr.includes(dst)) { p(`[INFO] [${(Date.now() / 1000).toFixed(3)}] [tf2_echo]: Waiting for transform ${src} ->  ${dst}: Invalid frame ID "${fr.includes(src) ? dst : src}" passed to canTransform argument - frame does not exist`, 'w'); return; }
-        const M = this.lookup(src, dst); if (!M) return;
+        const M = this.lookup(src, dst); if (!M) { p(`[INFO] [${(Date.now() / 1000).toFixed(3)}] [tf2_echo]: Waiting for transform ${src} ->  ${dst}: Could not find a connection between '${src}' and '${dst}' because they are not part of the same tree.Tf has two or more unconnected trees.`, 'w'); return; }
+        if (!shown) { shown = true; this.event('tf_echo', { src, dst }); }
         const f3 = (v) => (Math.abs(v) < 5e-4 ? 0 : v).toFixed(3), q = K3.quat(M), e = K3.rpy(M);
         p(`At time ${(() => { const st = stampNow(); return (st.sec + st.nanosec / 1e9).toFixed(9); })()}\n- Translation: [${f3(M[3])}, ${f3(M[7])}, ${f3(M[11])}]\n- Rotation: in Quaternion (xyzw) [${f3(q.x)}, ${f3(q.y)}, ${f3(q.z)}, ${f3(q.w)}]\n- Rotation: in RPY (radian) [${f3(e[0])}, ${f3(e[1])}, ${f3(e[2])}]\n- Rotation: in RPY (degree) [${f3(e[0] * 57.2958)}, ${f3(e[1] * 57.2958)}, ${f3(e[2] * 57.2958)}]`);
       }, 1000);
@@ -573,9 +595,14 @@ class SnoSim {
     }
     if (exe === 'teleop_twist_keyboard') {
       p(`This node takes keypresses from the keyboard and publishes them\nas Twist messages. (sim: keep the cursor in the input line)\n---------------------------\nMoving around:\n   u    i    o\n   j    k    l\n   m    ,    .\n\nFor Holonomic mode (strafing), hold down the shift key:\n   U    I    O\n   J    K    L\n   M    <    >\n\nanything else : stop\nq/z : increase/decrease max speeds by 10%\nCTRL-C to quit\n\ncurrently:\tspeed ${this.def.teleop[0]}\tturn ${this.def.teleop[1]}`, 'o');
-      const node = '/teleop_twist_keyboard'; B.addNode(node, 'teleop'); B.advertise(node, '/cmd_vel', 'geometry_msgs/msg/Twist');
+      // --ros-args -r __ns:=/robot2 (or -r cmd_vel:=/robot2/cmd_vel) points it at one robot of a fleet
+      const ta = SnoSim.rosArgs(r.slice(1)), tns = SnoSim.nsRule(ta.remaps) || '', node = SnoSim.resolve(SnoSim.nodeRule(ta.remaps) || 'teleop_twist_keyboard', tns), topic = this.remapper(ta.remaps, tns, node)('cmd_vel');
+      if (B.nodes.has(node)) return p(`[sim] ${node} is already running in another terminal: stop it there first (Ctrl+C), or give this one another name with -r __node:=…`, 'e');
+      B.addNode(node, 'teleop'); B.advertise(node, topic, 'geometry_msgs/msg/Twist');
+      if (topic !== '/cmd_vel') p(`(publishing on ${topic})`, 'd');
+      this.event('teleop_kb', { node, topic });
       const st = { sp: this.def.teleop[0], tn: this.def.teleop[1], x: 0, y: 0, w: 0 };
-      const send = () => B.publish(node, '/cmd_vel', 'geometry_msgs/msg/Twist', { linear: { x: st.x, y: st.y, z: 0 }, angular: { x: 0, y: 0, z: st.w } });
+      const send = () => B.publish(node, topic, 'geometry_msgs/msg/Twist', { linear: { x: st.x, y: st.y, z: 0 }, angular: { x: 0, y: 0, z: st.w } });
       const iv = setInterval(() => { if (st.x || st.y || st.w) send(); }, 100);
       const M = { i: [1, 0, 0], o: [1, 0, -1], j: [0, 0, 1], l: [0, 0, -1], u: [1, 0, 1], ',': [-1, 0, 0], '.': [-1, 0, 1], m: [-1, 0, -1], I: [1, 0, 0], O: [1, -1, 0], J: [0, 1, 0], L: [0, -1, 0], U: [1, 1, 0], '<': [-1, 0, 0], '>': [-1, -1, 0], M: [-1, 1, 0] };
       T.proc = {
@@ -596,39 +623,58 @@ class SnoSim {
   // procDefs: key -> { pkg, exe, node, kind, params() (the node's own defaults), launch() (what the robot's launch file
   // sets on top), check(k, v), crash (its last words when it dies at start-up), start(rec), stop(rec) }
   procDefs() { return {}; }
+  // the fully qualified name a process's node gets in namespace ns (a robot's own namespace, given by its launch file,
+  // or `-r __ns:=…`), renamed by `-r __node:=…`. A node with a namespace of its own (/camera/camera) keeps it below ns.
+  procNode(key, ns = '', name = null) {
+    const d = this.procDefs()[key]; let fq = SnoSim.resolve(String(d.node).replace(/^\/+/, ''), ns);
+    if (name) fq = fq.slice(0, fq.lastIndexOf('/') + 1) + name;
+    return fq;
+  }
+  // the node a robot process runs as right now (or would, started by the robot's launch file)
+  pn(key) { const r = this.procs[key]; return r ? r.node : this.procNode(key, this.ns || ''); }
+  // o: { remaps, params, T (the terminal that started it), ns (its namespace; default: `-r __ns:=…`, else the root) }
   startProc(key, o = {}) {
     const d = this.procDefs()[key]; if (!d) return;
     if (this.procs[key]) this.stopProc(key);
-    const rec = this.procs[key] = { key, R: this.remapper(o.remaps), remaps: o.remaps || [], un: [], T: o.T || null };
-    if (o.T) this.procTerm[d.node] = o.T; else delete this.procTerm[d.node];
+    const nsr = SnoSim.nsRule(o.remaps), ns = nsr != null ? nsr : SnoSim.normNs(o.ns || ''), node = this.procNode(key, ns, SnoSim.nodeRule(o.remaps));
+    const rec = this.procs[key] = { key, node, ns, R: this.remapper(o.remaps, node.slice(0, node.lastIndexOf('/')), node), remaps: o.remaps || [], un: [], T: o.T || null, opt: o };
+    if (!o.launched && this.launchLabel) delete this.launchLabel[node];   // started by hand: no longer part of a launch file's output
+    if (o.T) this.procTerm[node] = o.T; else delete this.procTerm[node];
     const given = o.params || {};
-    this.node(d.node, d.kind, d.params().map(([k, v, t, range, ro]) => [k, k in given ? given[k] : v, t, range, ro]));
+    this.node(node, d.kind, d.params().map(([k, v, t, range, ro]) => [k, k in given ? given[k] : v, t, range, ro]));
     d.start(rec);
-    if (SnoUI.cur === this) SnoUI.refreshTab('control');
+    if (this.isCur()) SnoUI.refreshTab('control');
   }
   stopProc(key) {
     const d = this.procDefs()[key], rec = this.procs[key]; if (!d || !rec) return;
     rec.un.forEach(f => { try { f(); } catch (e) { /* already gone */ } });
-    delete this.procs[key]; delete this.procTerm[d.node];
+    delete this.procs[key]; delete this.procTerm[rec.node];
     if (d.stop) d.stop(rec);
-    this.bus.removeNode(d.node);
-    if (SnoUI.cur === this) SnoUI.refreshTab('control');
+    this.bus.removeNode(rec.node);
+    if (this.isCur()) SnoUI.refreshTab('control');
   }
+  // is this the simulator on screen (a robot inside a fleet asks its fleet)
+  isCur() { return SnoUI.cur === this || (!!this.fleet && SnoUI.cur === this.fleet); }
   // the robot's launch file: its log header, then each process in order. cfg.<key> = false leaves a node out,
   // an object starts it with { params, remaps } on top of the launch file's values, cfg.died names one that crashes
   launchProcs(keys, cfg = {}) {
     const B = this.bus, D = this.procDefs(), d0 = new Date(), p2 = (v) => String(v).padStart(2, '0');
     const day = `${d0.getFullYear()}-${p2(d0.getMonth() + 1)}-${p2(d0.getDate())}-${p2(d0.getHours())}-${p2(d0.getMinutes())}-${p2(d0.getSeconds())}`;
     keys = keys.filter(k => cfg[k] !== false || cfg.died === k);
-    this.launchLabel = {};
-    this.log('launch', 'INFO', `All log files can be found below /home/learner/.ros/log/${day}-${this.id}-sim-${B.pid}`, true);
+    this.launchLabel = {}; this.launchTerm = cfg.T || null;
+    this.log('launch', 'INFO', `All log files can be found below /home/learner/.ros/log/${day}-${this.host || this.id + '-sim'}-${B.pid}`, true);
     this.log('launch', 'INFO', 'Default logging verbosity is set to INFO', true);
-    const run = keys.map((k, i) => { const d = D[k], label = `${d.exe}-${i + 1}`, pid = ++B.pid; this.launchLabel[d.node] = label; this.log(label, 'INFO', `process started with pid [${pid}]`, true); return [k, d, label, pid]; });
+    // the launch file pushes the robot's namespace (cfg.ns, else this.ns) onto every node; cfg.<key>.ns overrides one
+    const nsOf = (k) => { const c = cfg[k] && typeof cfg[k] === 'object' ? cfg[k] : {}; return c.ns != null ? c.ns : cfg.ns != null ? cfg.ns : (this.ns || ''); };
+    const run = keys.map((k, i) => { const d = D[k], label = `${d.exe}-${i + 1}`, pid = ++B.pid; this.launchLabel[this.procNode(k, SnoSim.normNs(nsOf(k)))] = label; this.log(label, 'INFO', `process started with pid [${pid}]`, true); return [k, d, label, pid]; });
     run.forEach(([k, d, label, pid]) => {
-      if (cfg[k] !== false) { const c = cfg[k] && typeof cfg[k] === 'object' ? cfg[k] : {}; this.startProc(k, { remaps: c.remaps, params: Object.assign({}, d.launch ? d.launch() : {}, c.params || {}) }); return; }
+      if (cfg[k] !== false) { const c = cfg[k] && typeof cfg[k] === 'object' ? cfg[k] : {}; this.startProc(k, Object.assign({ T: cfg.T || null }, c, { launched: true, remaps: c.remaps, ns: nsOf(k), params: Object.assign({}, d.launch ? d.launch(SnoSim.normNs(nsOf(k))) : {}, c.params || {}) })); return; }
       if (d.crash) this.log(label, 'ERROR', d.crash, 'out');
-      this.log(label, 'ERROR', `process has died [pid ${pid}, exit code 1, cmd '/opt/ros/jazzy/lib/${d.pkg}/${d.exe} --ros-args -r __node:=${d.node.slice(1)} --params-file /tmp/launch_params_${Math.random().toString(36).slice(2, 10)}'].`, true);
+      const nd = this.procNode(k, SnoSim.normNs(nsOf(k))), nsa = nd.lastIndexOf('/') > 0 ? ` -r __ns:=${nd.slice(0, nd.lastIndexOf('/'))}` : '';
+      this.log(label, 'ERROR', `process has died [pid ${pid}, exit code 1, cmd '/opt/ros/jazzy/lib/${d.pkg}/${d.exe} --ros-args -r __node:=${nd.slice(nd.lastIndexOf('/') + 1)}${nsa} --params-file /tmp/launch_params_${Math.random().toString(36).slice(2, 10)}'].`, true);
     });
+    this.launchTerm = null;
+    return run.map(([k, , label, pid]) => ({ key: k, label, pid, node: this.procNode(k, SnoSim.normNs(nsOf(k))) }));
   }
   /* ---------- TF: frames exist only while someone publishes them ---------- */
   noteStatic(node, list) {
@@ -722,12 +768,12 @@ class SnoSim {
     if (ra.bad.length) return p(`[ERROR] [rcl]: Couldn't parse remap rule or parameter: '${ra.bad[0]}' (write -r from:=to or -p name:=value after --ros-args)`, 'e');
     const pp = this.procParams(key, ra.params);
     if (pp.errs.length) { p(`terminate called after throwing an instance of 'rclcpp::exceptions::InvalidParameterTypeException'\n  what():  ${pp.errs[0]}\n[ros2run]: Aborted`, 'e'); return; }
-    ra.remaps.filter(([a]) => a.startsWith('__')).forEach(([a]) => p(`[sim] ${a} is not supported here: every node runs in the root namespace with its usual name.`, 'd'));
+    ra.remaps.filter(([a]) => a.startsWith('__') && a !== '__ns' && a !== '__node').forEach(([a]) => p(`[sim] ${a} is not supported here (only __ns and __node are).`, 'd'));
     const was = this.procs[key];
     if (was) {
       const old = was.T;
-      if (old && old !== T && old.proc && old.proc.pk === key) { old.proc = null; old.print(`[sim] ${d.node} was started again from another terminal.`, 'd'); old.ctx.ui.termState(); }
-      else if (!old) p(`[sim] Stopped the robot's own ${d.node} so this one can take over. On a real robot you would first stop the launch file that started it (Ctrl+C).`, 'd');
+      if (old && old !== T && old.proc && old.proc.pk === key) { old.proc = null; old.print(`[sim] ${was.node} was started again from another terminal.`, 'd'); old.ctx.ui.termState(); }
+      else if (!old) p(`[sim] Stopped the robot's own ${was.node} so this one can take over. On a real robot you would first stop the launch file that started it (Ctrl+C).`, 'd');
     }
     this.stopProc(key);
     this.startProc(key, { remaps: ra.remaps, params: pp.out, T });
@@ -999,6 +1045,7 @@ const SnoPanels = {
       <ul class="iface-list">${d.ifaces.map(([n, k, t, w]) => `<li><div class="ih"><code class="in">${esc(n)}</code><span class="ik k-${esc(k.split(' ')[0])}">${esc(k)}</span></div><div class="it">${esc(t)}</div><div class="iw">${md(w)}</div></li>`).join('')}</ul>
       ${d.jointDoc ? `<h3>Joints</h3><p class="sidecap" style="margin-top:4px">${md(d.jointDoc)}</p>` : ''}
       <h3>How close is this to the real robot?</h3><p class="sidecap" style="margin-top:4px">${md(d.realism)}</p>
+      ${d.launchFile ? `<h3>The launch file</h3><pre class="sno-launch" tabindex="0" aria-label="Launch file">${esc(d.launchFile)}</pre>` : ''}
       <p class="sno-disclaimer">${SNO_DISCLAIMER}</p></div>`;
   },
 };
@@ -1035,6 +1082,7 @@ const SNO_ART = {
   ainex: `<svg viewBox="0 0 200 150" aria-hidden="true"><ellipse cx="100" cy="140" rx="46" ry="6" fill="currentColor" opacity=".12"/><rect x="84" y="20" width="32" height="24" rx="6" fill="#2B3236"/><circle cx="100" cy="32" r="6" fill="#5EF2D6"/><circle cx="100" cy="32" r="2.6" fill="#0B1820"/><rect x="96" y="44" width="8" height="5" fill="#8E989E"/><rect x="78" y="49" width="44" height="40" rx="7" fill="#CDD4D8"/><rect x="88" y="56" width="24" height="16" rx="4" fill="#F26419"/><rect x="64" y="51" width="13" height="13" rx="3" fill="#1E2326"/><rect x="123" y="51" width="13" height="13" rx="3" fill="#1E2326"/><rect x="66" y="64" width="9" height="22" rx="3" fill="#B9C2C8"/><rect x="125" y="64" width="9" height="22" rx="3" fill="#B9C2C8"/><rect x="65" y="86" width="11" height="9" rx="2" fill="#1E2326"/><rect x="124" y="86" width="11" height="9" rx="2" fill="#1E2326"/><rect x="86" y="89" width="11" height="10" rx="2" fill="#1E2326"/><rect x="103" y="89" width="11" height="10" rx="2" fill="#1E2326"/><rect x="87" y="99" width="9" height="15" rx="2" fill="#B9C2C8"/><rect x="104" y="99" width="9" height="15" rx="2" fill="#B9C2C8"/><rect x="86" y="114" width="11" height="9" rx="2" fill="#1E2326"/><rect x="103" y="114" width="11" height="9" rx="2" fill="#1E2326"/><rect x="87" y="123" width="9" height="10" rx="2" fill="#B9C2C8"/><rect x="104" y="123" width="9" height="10" rx="2" fill="#B9C2C8"/><rect x="80" y="133" width="19" height="6" rx="2" fill="#16191B"/><rect x="101" y="133" width="19" height="6" rx="2" fill="#16191B"/></svg>`,
   r1: `<svg viewBox="0 0 200 150" aria-hidden="true"><ellipse cx="100" cy="142" rx="40" ry="5" fill="currentColor" opacity=".12"/><rect x="88" y="6" width="24" height="24" rx="9" fill="#E9EEF0" stroke="#8E989E"/><rect x="91" y="12" width="18" height="9" rx="4.5" fill="#0B1820"/><circle cx="96" cy="16.5" r="1.8" fill="#5EF2D6"/><circle cx="104" cy="16.5" r="1.8" fill="#5EF2D6"/><rect x="96" y="30" width="8" height="5" fill="#2B3236"/><path d="M80 36h40l-4 34H84z" fill="#E9EEF0" stroke="#8E989E"/><rect x="92" y="44" width="16" height="12" rx="3" fill="#2B3236"/><circle cx="76" cy="40" r="6" fill="#2B3236"/><circle cx="124" cy="40" r="6" fill="#2B3236"/><rect x="71" y="44" width="10" height="26" rx="5" fill="#E9EEF0" stroke="#8E989E"/><rect x="119" y="44" width="10" height="26" rx="5" fill="#E9EEF0" stroke="#8E989E"/><rect x="72" y="70" width="8" height="24" rx="4" fill="#2B3236"/><rect x="120" y="70" width="8" height="24" rx="4" fill="#2B3236"/><rect x="85" y="70" width="30" height="10" rx="4" fill="#2B3236"/><rect x="86" y="80" width="11" height="30" rx="5" fill="#E9EEF0" stroke="#8E989E"/><rect x="103" y="80" width="11" height="30" rx="5" fill="#E9EEF0" stroke="#8E989E"/><rect x="87" y="110" width="9" height="26" rx="4" fill="#2B3236"/><rect x="104" y="110" width="9" height="26" rx="4" fill="#2B3236"/><rect x="82" y="135" width="17" height="6" rx="3" fill="#16191B"/><rect x="101" y="135" width="17" height="6" rx="3" fill="#16191B"/></svg>`,
   limo: `<svg viewBox="0 0 200 150" aria-hidden="true"><ellipse cx="100" cy="122" rx="70" ry="6" fill="currentColor" opacity=".12"/><rect x="40" y="64" width="120" height="40" rx="8" fill="#2B3236"/><rect x="46" y="58" width="108" height="12" rx="4" fill="#8E989E"/><rect x="130" y="72" width="26" height="12" rx="3" fill="#0B1820"/><circle cx="137" cy="78" r="3" fill="#5EF2D6"/><circle cx="148" cy="78" r="3" fill="#5EF2D6"/><rect x="104" y="44" width="30" height="14" rx="3" fill="#1E2326"/><rect x="108" y="40" width="22" height="6" rx="3" fill="#F26419"/><circle cx="64" cy="104" r="16" fill="#16191B"/><circle cx="64" cy="104" r="6" fill="#B9C2C8"/><circle cx="136" cy="104" r="16" fill="#16191B"/><circle cx="136" cy="104" r="6" fill="#B9C2C8"/></svg>`,
+  fleet: `<svg viewBox="0 0 200 150" aria-hidden="true"><ellipse cx="100" cy="126" rx="88" ry="6" fill="currentColor" opacity=".12"/><g transform="translate(-22 40) scale(0.66)"><rect x="40" y="64" width="120" height="40" rx="8" fill="#E9EEF0"/><rect x="46" y="58" width="108" height="12" rx="4" fill="#8E989E"/><rect x="46" y="84" width="76" height="6" rx="2" fill="#E8590C"/><rect x="130" y="72" width="26" height="12" rx="3" fill="#0B1820"/><circle cx="137" cy="78" r="3" fill="#5EF2D6"/><circle cx="148" cy="78" r="3" fill="#5EF2D6"/><rect x="104" y="44" width="30" height="14" rx="3" fill="#1E2326"/><rect x="108" y="40" width="22" height="6" rx="3" fill="#E8590C"/><circle cx="72" cy="51" r="11" fill="#E8590C"/><text x="72" y="55.5" text-anchor="middle" font-family="Lexend, sans-serif" font-weight="800" font-size="13" fill="#fff">2</text><circle cx="64" cy="104" r="16" fill="#16191B"/><circle cx="64" cy="104" r="6" fill="#B9C2C8"/><circle cx="136" cy="104" r="16" fill="#16191B"/><circle cx="136" cy="104" r="6" fill="#B9C2C8"/></g><g transform="translate(52 24) scale(0.8)"><rect x="40" y="64" width="120" height="40" rx="8" fill="#24324A"/><rect x="46" y="58" width="108" height="12" rx="4" fill="#8E989E"/><rect x="46" y="84" width="76" height="6" rx="2" fill="#2F6FD0"/><rect x="130" y="72" width="26" height="12" rx="3" fill="#0B1820"/><circle cx="137" cy="78" r="3" fill="#5EF2D6"/><circle cx="148" cy="78" r="3" fill="#5EF2D6"/><rect x="104" y="44" width="30" height="14" rx="3" fill="#1E2326"/><rect x="108" y="40" width="22" height="6" rx="3" fill="#2F6FD0"/><circle cx="72" cy="51" r="11" fill="#2F6FD0"/><text x="72" y="55.5" text-anchor="middle" font-family="Lexend, sans-serif" font-weight="800" font-size="13" fill="#fff">1</text><circle cx="64" cy="104" r="16" fill="#16191B"/><circle cx="64" cy="104" r="6" fill="#B9C2C8"/><circle cx="136" cy="104" r="16" fill="#16191B"/><circle cx="136" cy="104" r="6" fill="#B9C2C8"/></g><path d="M48 62 C 80 30, 112 28, 136 42" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="4 4" opacity=".45"/></svg>`,
   cobot: `<svg viewBox="0 0 200 150" aria-hidden="true"><ellipse cx="96" cy="132" rx="70" ry="6" fill="currentColor" opacity=".12"/><rect x="36" y="76" width="120" height="38" rx="8" fill="#2B3236"/><rect x="42" y="70" width="108" height="11" rx="4" fill="#8E989E"/><rect x="128" y="84" width="24" height="11" rx="3" fill="#0B1820"/><circle cx="60" cy="114" r="15" fill="#16191B"/><circle cx="60" cy="114" r="5.5" fill="#B9C2C8"/><circle cx="132" cy="114" r="15" fill="#16191B"/><circle cx="132" cy="114" r="5.5" fill="#B9C2C8"/><rect x="70" y="56" width="22" height="16" rx="4" fill="#F6F8F9" stroke="#8E989E"/><path d="M81 56L92 26" stroke="#F6F8F9" stroke-width="11" stroke-linecap="round"/><path d="M81 56L92 26" stroke="#8E989E" stroke-width="1.5" stroke-linecap="round" opacity=".6"/><circle cx="81" cy="56" r="6" fill="#2B3236"/><circle cx="92" cy="26" r="6" fill="#2B3236"/><path d="M92 26L128 34" stroke="#F6F8F9" stroke-width="9" stroke-linecap="round"/><circle cx="128" cy="34" r="5" fill="#2B3236"/><path d="M128 34v14" stroke="#2B3236" stroke-width="6"/><path d="M122 48v10M134 48v10" stroke="#2B3236" stroke-width="3.5" stroke-linecap="round"/><rect x="123" y="56" width="10" height="10" rx="2" fill="#E5484D"/></svg>`,
 };
 const SnoUI = {
@@ -1043,7 +1091,7 @@ const SnoUI = {
   mountHub(el) {
     const v = h('div', { class: 'view view-wide sno-hub' });
     v.innerHTML = `<div class="view-head"><div><h1>SnoBots Robots</h1><p>Virtual twins of the team's robots, running on real physics: mass, torque-limited motors, contacts and friction. Walk, drive, pick, and program them with ROS 2, right in your browser.</p></div></div>`;
-    [['Humanoids', 'Biped robots with servo joints, walking gaits and cameras.', ['ainex', 'r1']], ['Autonomous cars', 'A four-mode mobile base with lidar, plus a version that carries a 6-axis arm.', ['limo', 'cobot']]].forEach(([title, sub, ids]) => {
+    [['Humanoids', 'Biped robots with servo joints, walking gaits and cameras.', ['ainex', 'r1']], ['Autonomous cars', 'A four-mode mobile base with lidar, plus a version that carries a 6-axis arm.', ['limo', 'cobot']], ['Multi-robot', 'Several robots on one ROS graph, kept apart by namespaces and TF prefixes.', ['fleet']]].forEach(([title, sub, ids]) => {
       const sec = h('section', { class: 'sno-sec', 'aria-label': title, html: `<h2>${title}</h2><p class="sub">${sub}</p>` });
       const grid = h('div', { class: 'sno-grid' });
       ids.forEach(id => {
